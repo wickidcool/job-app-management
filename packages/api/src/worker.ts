@@ -1,6 +1,6 @@
 /// <reference types="@cloudflare/workers-types" />
 import { buildApp } from './app.js';
-import { runWithEnv } from './db/context.js';
+import { closeRequestDb, createRequestContext, runInContext } from './db/context.js';
 import { isDatabaseUnreachable } from './db/connect-bound.js';
 import { isHyperdriveTimeout, isSubrequestExhaustion } from './db/hyperdrive.js';
 import type { Env } from './types/env.js';
@@ -12,10 +12,13 @@ const MAX_HYPERDRIVE_RETRIES = 3;
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     for (let attempt = 1; attempt <= MAX_HYPERDRIVE_RETRIES; attempt++) {
+      // A fresh request context per attempt (fresh pool) so a retry never
+      // reuses a potentially broken connection. Held here so the `finally` can
+      // release the pool this attempt opened — on the success path too, which
+      // is the leak WIC-2977 fixes.
+      const requestCtx = createRequestContext(env);
       try {
-        // Each runWithEnv call creates a fresh request context (fresh Hyperdrive
-        // connection) so retries don't reuse a potentially broken connection.
-        return await runWithEnv(env, () =>
+        return await runInContext(requestCtx, () =>
           Promise.resolve(app.fetch(request, env as Record<string, unknown>, ctx))
         );
       } catch (err) {
@@ -61,6 +64,13 @@ export default {
           }),
           { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '1' } }
         );
+      } finally {
+        // Release this attempt's DB connection once the response is on its way.
+        // Runs on success (return), retry (continue) and error-return alike, so
+        // no served request leaves a connection dangling at the pooler. Deferred
+        // via waitUntil so the close completes after the Worker returns without
+        // delaying the response. See db/context.ts closeRequestDb / WIC-2977.
+        ctx.waitUntil(closeRequestDb(requestCtx));
       }
     }
     // unreachable
