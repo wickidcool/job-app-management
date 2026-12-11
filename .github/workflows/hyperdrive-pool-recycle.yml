@@ -1,0 +1,181 @@
+# WIC-3036: durable auto-repair for the production Hyperdrive origin-pool wedge.
+#
+# Root cause (measured, see WIC-3036 / WIC-3035):
+#   Hyperdrive pools up to `origin_connection_limit` (20 — the free-tier max)
+#   origin connections to the Supabase transaction pooler (Supavisor, :6543).
+#   Supavisor reaps idle *server* connections on its own timeout while Hyperdrive
+#   keeps counting those now-dead sockets as live. Under real traffic the idle
+#   sockets rot until every slot is a zombie, and every new query then waits on a
+#   slot that never frees -> `/api/health` 503 with
+#   "Timed out while waiting for an open slot in the pool." It self-heals only
+#   after the dead sockets finally TCP-timeout (hours), so the site is down in the
+#   meantime. The WIC-2977 (#529) Worker-side leak fix mitigates but does not
+#   eliminate this origin-side dynamic.
+#
+# Why *this* lever: at the 20-connection ceiling the emergency recovery that
+#   worked on 2026-12-11 — raising the limit *above* the wedge — is no longer
+#   available (20 is the API max for a free-tier account; PATCH to 40 is HTTP 400
+#   "valid range (5-20)"). Cloudflare exposes a purpose-built, non-destructive
+#   **restart** endpoint that tears down and rebuilds the origin connection pool,
+#   dropping every wedged/phantom socket, independent of the limit. Calling it on
+#   a schedule drops the dead sockets *before* they accumulate to exhaustion; the
+#   observed clean->saturated horizon is "a few hours", so hourly stays well ahead.
+#
+# This workflow is NON-DESTRUCTIVE: it only POSTs the restart endpoint. It never
+# changes the origin, the password, the connection limit, or the config id, and it
+# opens no PR. Reverting it is deleting this file (or disabling the schedule).
+#
+# On-demand recovery: dispatch this workflow manually for an instant, approved,
+# repeatable recovery lever — this replaces the ad-hoc manual limit-juggling used
+# during the 2026-12-11 incidents, and it works even at the 20-connection ceiling.
+#
+# Deeper architectural follow-up (tracked separately, NOT done here): re-point the
+# Hyperdrive origin from the :6543 transaction pooler to the :5432 session pooler,
+# which Cloudflare recommends behind Hyperdrive (Hyperdrive does its own pooling;
+# stacking it on Supavisor transaction mode is what wedges). That needs the DB
+# password + an origin PATCH and is higher-risk, so it is a separate card.
+
+name: Recycle production Hyperdrive pool
+
+on:
+  schedule:
+    # Hourly, offset off the top of the hour to avoid contention with other crons.
+    # Horizon to exhaustion is measured in hours, so hourly keeps comfortable margin.
+    - cron: "41 * * * *"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Why you are recycling now (recorded in the run log)."
+        required: false
+        default: "manual on-demand recycle"
+        type: string
+
+# Read-only: this workflow does not commit or open PRs.
+permissions:
+  contents: read
+
+# Never let two recycles overlap, and never cancel one in flight (a restart is
+# cheap but the pool rebuild should complete before another begins).
+concurrency:
+  group: hyperdrive-pool-recycle
+  cancel-in-progress: false
+
+jobs:
+  recycle:
+    name: Restart the prod Hyperdrive origin pool + verify health
+    runs-on: ubuntu-latest
+    # WIC-1095 house rule: every job is bounded.
+    timeout-minutes: 10
+    # CLOUDFLARE_ACCOUNT_ID lives ONLY as a `production` environment secret; without
+    # this line it interpolates to empty and the call fails like a dead token. The
+    # token itself (CLOUDFLARE_CAREERPIN_API_TOKEN) is a repo-level secret and needs
+    # no environment, but is declared here for the rest of the list. Same pattern as
+    # provision-prod-hyperdrive.yml.
+    environment: production
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve the production Hyperdrive config id from wrangler.jsonc
+        id: cfg
+        run: |
+          set -euo pipefail
+          # Parse the TOP-LEVEL hyperdrive block (single-tab indent) — that is the
+          # production config. The env.preview block is nested deeper and points at
+          # the DEV database; we must never restart that one from here.
+          CONFIG_ID=$(python3 - <<'PY'
+          import re, sys
+          src = open("wrangler.jsonc", encoding="utf-8").read()
+          # First top-level ("\n\t") hyperdrive array, then its first "id".
+          m = re.search(r'\n\t"hyperdrive"\s*:\s*\[(.*?)\]', src, re.S)
+          if not m:
+              sys.exit("could not find top-level hyperdrive block in wrangler.jsonc")
+          idm = re.search(r'"id"\s*:\s*"([0-9a-f]{32})"', m.group(1))
+          if not idm:
+              sys.exit("could not find id in top-level hyperdrive block")
+          print(idm.group(1))
+          PY
+          )
+          PREVIEW_ID="374db58fe1014823a9e54ba393125676"
+          if [ "$CONFIG_ID" = "$PREVIEW_ID" ]; then
+            echo "::error::Resolved config id equals the PREVIEW (dev) id. Refusing."
+            exit 1
+          fi
+          echo "resolved production Hyperdrive config id: $CONFIG_ID"
+          echo "config_id=$CONFIG_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Restart the Hyperdrive connection pool
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          set -euo pipefail
+          # NOTE: deliberately no `set -x` — the token is in scope for this step.
+          echo "reason: ${REASON:-scheduled}"
+
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID are empty."
+            echo "Token reads from the repo-level CLOUDFLARE_CAREERPIN_API_TOKEN secret;"
+            echo "CLOUDFLARE_ACCOUNT_ID is a 'production' environment secret (see environment:)."
+            exit 1
+          fi
+
+          API="https://api.cloudflare.com/client/v4"
+          URL="$API/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs/$CONFIG_ID/restart"
+
+          BODY="$(mktemp)"
+          # Restart takes no request body. Auth via header kept out of argv.
+          HTTP=$(curl -s -o "$BODY" -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Content-Type: application/json" \
+            "$URL")
+          echo "restart -> HTTP $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Hyperdrive restart failed (HTTP $HTTP)."
+            # Error messages are safe to surface; no secret is in the response.
+            jq -r '.errors[]? | "  - [\(.code)] \(.message)"' "$BODY" 2>/dev/null || cat "$BODY"
+            exit 1
+          fi
+          SUCCESS=$(jq -r '.success' "$BODY" 2>/dev/null || echo "false")
+          if [ "$SUCCESS" != "true" ]; then
+            echo "::error::Restart returned HTTP 200 but success=false."
+            jq -r '.errors[]? | "  - [\(.code)] \(.message)"' "$BODY" 2>/dev/null || cat "$BODY"
+            exit 1
+          fi
+          echo "Hyperdrive pool restart accepted."
+
+      - name: Verify production health recovers
+        run: |
+          set -euo pipefail
+          # Give the pool a moment to rebuild before probing.
+          sleep 10
+          URL="https://app.careerpin.app/api/health"
+          ok=0
+          last=""
+          # ~12 attempts over ~60s. A proactive restart should go green well inside
+          # this window; a persistent red here is a genuine recurrence alarm, which
+          # SHOULD fail the run so it is visible.
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /tmp/h.json -w '%{http_code}' --max-time 20 "$URL" || echo "000")
+            db=$(jq -r '.db // "?"' /tmp/h.json 2>/dev/null || echo "?")
+            last="HTTP $code db=$db"
+            echo "attempt $i: $last"
+            if [ "$code" = "200" ] && [ "$db" = "ok" ]; then
+              ok=$((ok + 1))
+              # Require a few consecutive clean probes so we do not call a blip green.
+              if [ "$ok" -ge 3 ]; then
+                echo "health recovered: 3 consecutive clean probes."
+                exit 0
+              fi
+            else
+              ok=0
+            fi
+            sleep 5
+          done
+          echo "::error::Production health did not recover after restart (last: $last)."
+          exit 1
