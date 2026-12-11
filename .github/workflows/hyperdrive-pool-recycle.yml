@@ -66,11 +66,15 @@ jobs:
     runs-on: ubuntu-latest
     # WIC-1095 house rule: every job is bounded.
     timeout-minutes: 10
-    # CLOUDFLARE_ACCOUNT_ID lives ONLY as a `production` environment secret; without
-    # this line it interpolates to empty and the call fails like a dead token. The
-    # token itself (CLOUDFLARE_CAREERPIN_API_TOKEN) is a repo-level secret and needs
-    # no environment, but is declared here for the rest of the list. Same pattern as
-    # provision-prod-hyperdrive.yml.
+    # The account ID is the repo-level VARIABLE `CLOUDFLARE_CAREERPIN_ACCOUNT_ID`,
+    # not a secret and not per-environment (WIC-2616, 2026-10-17: prod and dev share
+    # one Cloudflare account, the per-env `secrets.CLOUDFLARE_ACCOUNT_ID` kept
+    # drifting, and an account ID is a non-secret identifier — so deploy.yml made the
+    # repo variable the single source of truth). The token
+    # (CLOUDFLARE_CAREERPIN_API_TOKEN) is a repo-level secret. Neither needs an
+    # environment; `environment: production` is kept only to match the house pattern
+    # and in case prod-scoped creds are added later. The `production` environment has
+    # no reviewers/branch policy, so it does not gate the hourly cron.
     environment: production
 
     steps:
@@ -110,7 +114,7 @@ jobs:
       - name: Restart the Hyperdrive connection pool
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_CAREERPIN_ACCOUNT_ID }}
           CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
           REASON: ${{ inputs.reason }}
         run: |
@@ -121,7 +125,7 @@ jobs:
           if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
             echo "::error::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID are empty."
             echo "Token reads from the repo-level CLOUDFLARE_CAREERPIN_API_TOKEN secret;"
-            echo "CLOUDFLARE_ACCOUNT_ID is a 'production' environment secret (see environment:)."
+            echo "account ID reads from the repo-level CLOUDFLARE_CAREERPIN_ACCOUNT_ID variable."
             exit 1
           fi
 
