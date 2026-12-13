@@ -22,9 +22,18 @@ import { authMiddleware } from './middleware/auth.js';
 import { httpsRedirect, securityHeaders } from './middleware/security.js';
 import { AppError } from './types/index.js';
 import type { AppEnv } from './types/env.js';
-import { describeDbFailure, isDatabaseUnreachable } from './db/connect-bound.js';
+import {
+  describeDbFailure,
+  isDatabaseUnreachable,
+  raceDbDeadline,
+  resolveQueryDeadlineMs,
+} from './db/connect-bound.js';
 import { getRequestContext } from './db/context.js';
-import { isHyperdriveTimeout, isSubrequestExhaustion } from './db/hyperdrive.js';
+import {
+  isHyperdriveTimeout,
+  isStatementTimeout,
+  isSubrequestExhaustion,
+} from './db/hyperdrive.js';
 
 /**
  * Extensions the asset pipeline actually serves. A dotted path outside this set is a
@@ -108,7 +117,17 @@ export function buildApp() {
     let db: 'ok' | 'not_applicable' | string = 'not_applicable';
     if (hyperdrive || hasDbUrl) {
       try {
-        await getDb().execute(sql`SELECT 1`);
+        // Bound the probe so /api/health can never hang to the edge timeout
+        // (HTTP 000). The connect deadline covers a dial loop that never
+        // connects; this covers a pool that connected and then wedged — the
+        // query never returns. Without it a wedged Hyperdrive origin pool left
+        // this await pending for the full client timeout, so monitors and the
+        // WIC-3082/WIC-3036 auto-repair trigger saw nothing to act on (WIC-3083).
+        const ctx = getRequestContext();
+        const probe = Promise.resolve(getDb().execute(sql`SELECT 1`));
+        await (ctx
+          ? raceDbDeadline(ctx, probe, resolveQueryDeadlineMs(c.env?.DB_QUERY_DEADLINE_MS))
+          : probe);
         db = 'ok';
       } catch (err) {
         // Report what actually failed. A connect-deadline trip surfaces as
@@ -215,6 +234,10 @@ export function buildApp() {
     // been torn down, so this is availability, and retrying would only re-enter
     // the dial loop the teardown just stopped.
     if (isDatabaseUnreachable(err)) throw err;
+
+    // A server-side statement_timeout cancelled a stalled query (WIC-3083).
+    // Availability, not a route bug — worker.ts answers 503 + Retry-After.
+    if (isStatementTimeout(err)) throw err;
 
     if (err instanceof AppError) {
       return c.json(
