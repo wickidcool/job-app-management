@@ -5,8 +5,24 @@ import {
   assertDbReachable,
   createConnectBound,
   resolveConnectDeadlineMs,
+  resolveDeadlineMs,
 } from './connect-bound.js';
 import { getRequestContext, type RequestContext } from './context.js';
+
+/**
+ * Server-side `statement_timeout` (ms) for the Workers pool. Bounds a query
+ * that reaches a backend and then stalls — the pool-wedge class that the
+ * connect deadline cannot see because it is disarmed once connected (WIC-3083).
+ *
+ * Deliberately generous: ordinary queries here are indexed, per-user and
+ * cursor-paginated, so they finish in well under a second, while this only
+ * cancels a query stuck for 8s — never a legitimate interactive one, and
+ * comfortably under the ~12s client timeout the wedge was blowing through. It
+ * bounds SQL execution only, so the long non-DB work in some handlers (AI
+ * generation, PDF/DOCX parsing) is untouched — which is exactly why this is set
+ * at the DB layer rather than as a blanket request timeout.
+ */
+export const DEFAULT_STATEMENT_TIMEOUT_MS = 8000;
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _sql: ReturnType<typeof postgres> | null = null;
@@ -51,9 +67,17 @@ function createWorkersPool(
   extra: Record<string, unknown> = {}
 ): ReturnType<typeof postgres> {
   const bound = createConnectBound(ctx, resolveConnectDeadlineMs(ctx.env?.DB_CONNECT_DEADLINE_MS));
+  // Server-side query bound, sent as a startup parameter. `0` disables it
+  // (Postgres treats `statement_timeout = 0` as no limit), which is the honest
+  // way to turn it off rather than omitting the key. See WIC-3083.
+  const statementTimeoutMs = resolveDeadlineMs(
+    ctx.env?.DB_STATEMENT_TIMEOUT_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS
+  );
   const sql = postgres(connectionString, {
     ...WORKERS_CONNECTION_OPTIONS,
     ...extra,
+    connection: { statement_timeout: statementTimeoutMs },
     ...bound.options,
   });
   bound.arm(sql);

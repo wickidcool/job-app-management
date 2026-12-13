@@ -112,6 +112,24 @@ export interface Env {
    * deploy without the secret degrades to "no auto-repair" rather than erroring.
    */
   HYPERDRIVE_RESTART_TOKEN?: string;
+  /**
+   * Milliseconds the bounded DB probe (`/api/health`) waits for a query result
+   * before failing fast, so the probe can never hang to the edge timeout when a
+   * pool connects but then wedges mid-query (WIC-3083). Defaults to
+   * `DEFAULT_QUERY_DEADLINE_MS`; blank/unparseable falls back to it, same
+   * coercion guard as `DB_CONNECT_DEADLINE_MS`. See `resolveQueryDeadlineMs`.
+   */
+  DB_QUERY_DEADLINE_MS?: string;
+  /**
+   * Server-side `statement_timeout` (milliseconds) applied to the Workers
+   * postgres-js pool, so a query that reaches a backend but stalls is cancelled
+   * rather than hanging the request (WIC-3083). Generous by default
+   * (`DEFAULT_STATEMENT_TIMEOUT_MS`) so ordinary interactive queries are never
+   * cut short; blank/unparseable falls back. Bounds only SQL execution time, so
+   * it does not touch non-DB work (AI generation, PDF/DOCX parsing) that runs
+   * synchronously in the same request. `'0'` disables it (Postgres semantics).
+   */
+  DB_STATEMENT_TIMEOUT_MS?: string;
 }
 
 export interface HonoVariables {

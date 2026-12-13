@@ -4,7 +4,11 @@ import { buildApp } from './app.js';
 import { getDb } from './db/client.js';
 import { closeRequestDb, createRequestContext, runInContext } from './db/context.js';
 import { isDatabaseUnreachable } from './db/connect-bound.js';
-import { isHyperdriveTimeout, isSubrequestExhaustion } from './db/hyperdrive.js';
+import {
+  isHyperdriveTimeout,
+  isStatementTimeout,
+  isSubrequestExhaustion,
+} from './db/hyperdrive.js';
 import {
   handleRecycleTick,
   PROBE_TIMEOUT_MS,
@@ -90,6 +94,22 @@ export default {
               },
             }),
             { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '5' } }
+          );
+        }
+        // A query reached a backend and stalled past the server-side
+        // statement_timeout (WIC-3083). The pool is healthy, so unlike the
+        // connect-deadline trip there is nothing torn down — but a stalled
+        // backend will not clear on an immediate retry, and a retry costs
+        // subrequests, so answer once with a short Retry-After.
+        if (isStatementTimeout(err)) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 'SERVICE_UNAVAILABLE',
+                message: 'Database query timed out. Please retry.',
+              },
+            }),
+            { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '1' } }
           );
         }
         if (isHyperdriveTimeout(err) && attempt < MAX_HYPERDRIVE_RETRIES) {

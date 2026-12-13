@@ -155,16 +155,23 @@ function stringifyEndpointPart(value: unknown): string | undefined {
  *
  * A genuine server-side disconnect leaves `ctx.dbUnreachable` unset and so keeps
  * its own message, which is what distinguishes the two.
+ *
+ * Two circuit trips reach here now: the connect deadline (`arm()`) and the
+ * post-connect query deadline (`raceDbDeadline`, WIC-3083). The verb is chosen
+ * from the detail so a query-phase wedge does not report "connect deadline
+ * exceeded", which would point a reader at the handshake when the handshake
+ * succeeded. The connect-phase string is unchanged.
  */
 export function describeDbFailure(err: unknown, ctx: RequestContext | undefined): string {
   const message = err instanceof Error ? err.message : String(err);
   const tripped = ctx?.dbUnreachable;
   if (!(tripped instanceof DatabaseUnreachableError)) return message;
 
+  const phase = tripped.detail.includes('query') ? 'query' : 'connect';
   const endpoint = endpointOf(err);
   return endpoint
-    ? `connect deadline exceeded: ${tripped.detail} (${endpoint})`
-    : `connect deadline exceeded: ${tripped.detail}`;
+    ? `${phase} deadline exceeded: ${tripped.detail} (${endpoint})`
+    : `${phase} deadline exceeded: ${tripped.detail}`;
 }
 
 /**
@@ -203,12 +210,37 @@ export const DEFAULT_CONNECT_DEADLINE_MS = 1500;
  * blank default, and it is the tempting one-character version of this fix, but
  * it would take the instant-trip escape hatch with it.
  */
-export function resolveConnectDeadlineMs(raw: string | undefined): number {
+export function resolveDeadlineMs(raw: string | undefined, fallbackMs: number): number {
   // `trim()` rather than `=== ''`: a value pushed through a shell or a YAML
   // block can arrive as a lone newline, and `Number('\n')` is `0` too.
-  if (raw === undefined || raw.trim() === '') return DEFAULT_CONNECT_DEADLINE_MS;
+  if (raw === undefined || raw.trim() === '') return fallbackMs;
   const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_CONNECT_DEADLINE_MS;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallbackMs;
+}
+
+export function resolveConnectDeadlineMs(raw: string | undefined): number {
+  return resolveDeadlineMs(raw, DEFAULT_CONNECT_DEADLINE_MS);
+}
+
+/**
+ * Wall-clock bound on a DB operation that may hang *after* a healthy connect —
+ * the "pool wedge" class (WIC-3083). The connect deadline above
+ * (`createConnectBound`) is disarmed on the first ParameterStatus, so once the
+ * startup handshake completes it cannot catch anything; a query that then never
+ * returns — a Hyperdrive origin pool that accepted the session but cannot reach
+ * a backend slot — hangs the whole invocation to the edge timeout and the
+ * client sees nothing (HTTP 000). This bounds that query the same way the
+ * connect deadline bounds the dial loop.
+ *
+ * Long enough that an ordinary query (a few hundred ms, even cold through
+ * Hyperdrive) is never cut short; short enough that a monitor or the WIC-3082 /
+ * WIC-3036 auto-repair trigger sees a fast `503 degraded` instead of a hang it
+ * cannot act on.
+ */
+export const DEFAULT_QUERY_DEADLINE_MS = 3000;
+
+export function resolveQueryDeadlineMs(raw: string | undefined): number {
+  return resolveDeadlineMs(raw, DEFAULT_QUERY_DEADLINE_MS);
 }
 
 /** The slice of a postgres-js pool this module needs. */
@@ -296,4 +328,56 @@ export function tripDbCircuit(ctx: RequestContext, sql: EndablePool, detail: str
 /** Fail fast for every later getDb() in a request whose circuit has tripped. */
 export function assertDbReachable(ctx: RequestContext): void {
   if (ctx.dbUnreachable) throw ctx.dbUnreachable;
+}
+
+/**
+ * Race a DB operation against a deadline so a wedged-but-connected pool fails
+ * fast instead of hanging to the edge timeout (WIC-3083).
+ *
+ * On expiry it trips the request circuit, which tears the pool down — that
+ * teardown is what abandons the wedged query (postgres-js `terminate()` rejects
+ * the in-flight query with `CONNECTION_DESTROYED`) and guarantees no later
+ * `getDb()` in the request rebuilds one. The circuit teardown also means this
+ * leaves no connection dangling at the pooler: the same lifecycle WIC-2977
+ * relies on. It then rejects with the request's `DatabaseUnreachableError`, so
+ * the identical `503 + Retry-After` (worker.ts) and `503 degraded` (/api/health)
+ * paths fire as for a connect-deadline trip — `describeDbFailure` renders it as
+ * a deadline we exceeded, not an upstream fault (WIC-2163).
+ *
+ * The losing `op` is swallowed so its eventual rejection from the torn-down pool
+ * is never an unhandled rejection. A deadline of `0` arms on the first macrotask
+ * (the instant-trip escape hatch the resolver preserves), so tests can force it.
+ */
+export async function raceDbDeadline<T>(
+  ctx: RequestContext,
+  op: Promise<T>,
+  deadlineMs: number,
+  timers: Timers = realTimers
+): Promise<T> {
+  // Swallow a late rejection from `op` regardless of who wins — once the pool is
+  // torn down the wedged query rejects, and nothing is left awaiting it.
+  void op.catch(() => {});
+
+  let handle: unknown;
+  const deadline = new Promise<never>((_, reject) => {
+    handle = timers.setTimeout(() => {
+      handle = undefined;
+      const detail = `no query result within ${deadlineMs}ms`;
+      const sql = ctx.sql as EndablePool | undefined;
+      if (sql) {
+        tripDbCircuit(ctx, sql, detail);
+      } else if (!ctx.dbUnreachable) {
+        // No pool to tear down (e.g. the circuit already tripped elsewhere);
+        // still open the circuit so later getDb() calls fail fast.
+        ctx.dbUnreachable = new DatabaseUnreachableError(detail);
+      }
+      reject(ctx.dbUnreachable ?? new DatabaseUnreachableError(detail));
+    }, deadlineMs);
+  });
+
+  try {
+    return await Promise.race([op, deadline]);
+  } finally {
+    if (handle !== undefined) timers.clearTimeout(handle as never);
+  }
 }
