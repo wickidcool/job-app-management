@@ -81,7 +81,14 @@ export interface RecycleDeps {
   /** Resolve `'ok'` if the pool answers `SELECT 1` within `PROBE_TIMEOUT_MS`, else `'wedged'`. */
   probe: () => Promise<ProbeOutcome>;
   /** POST the Cloudflare Hyperdrive restart endpoint. */
-  restart: (env: Required<Pick<RecycleEnv, 'HYPERDRIVE_CONFIG_ID' | 'CLOUDFLARE_ACCOUNT_ID' | 'HYPERDRIVE_RESTART_TOKEN'>>) => Promise<RestartResult>;
+  restart: (
+    env: Required<
+      Pick<
+        RecycleEnv,
+        'HYPERDRIVE_CONFIG_ID' | 'CLOUDFLARE_ACCOUNT_ID' | 'HYPERDRIVE_RESTART_TOKEN'
+      >
+    >
+  ) => Promise<RestartResult>;
   /** Structured log sink (Workers observability in prod; captured in tests). */
   log: (line: Record<string, unknown>) => void;
   /** `fetch`, injected for the default `restart`/`probe` wiring. */
@@ -121,11 +128,19 @@ export async function handleRecycleTick(
 
   // Never restart the dev pool, whatever the crons say.
   if (configId === PREVIEW_HYPERDRIVE_CONFIG_ID) {
-    deps.log({ ...base, action: 'skipped', reason: 'refusing to restart the PREVIEW Hyperdrive config' });
+    deps.log({
+      ...base,
+      action: 'skipped',
+      reason: 'refusing to restart the PREVIEW Hyperdrive config',
+    });
     return 'skipped';
   }
 
-  const resolved = { HYPERDRIVE_CONFIG_ID: configId, CLOUDFLARE_ACCOUNT_ID: accountId, HYPERDRIVE_RESTART_TOKEN: token };
+  const resolved = {
+    HYPERDRIVE_CONFIG_ID: configId,
+    CLOUDFLARE_ACCOUNT_ID: accountId,
+    HYPERDRIVE_RESTART_TOKEN: token,
+  };
 
   // PROACTIVE: unconditional refresh. Any non-health cron falls here, so a
   // mis-wired extra cron errs toward prevention rather than silently doing
@@ -176,7 +191,9 @@ export async function handleRecycleTick(
  * retries.
  */
 export async function restartHyperdrivePool(
-  env: Required<Pick<RecycleEnv, 'HYPERDRIVE_CONFIG_ID' | 'CLOUDFLARE_ACCOUNT_ID' | 'HYPERDRIVE_RESTART_TOKEN'>>,
+  env: Required<
+    Pick<RecycleEnv, 'HYPERDRIVE_CONFIG_ID' | 'CLOUDFLARE_ACCOUNT_ID' | 'HYPERDRIVE_RESTART_TOKEN'>
+  >,
   fetchImpl: typeof fetch = fetch
 ): Promise<RestartResult> {
   const url = `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/hyperdrive/configs/${env.HYPERDRIVE_CONFIG_ID}/restart`;
@@ -191,7 +208,10 @@ export async function restartHyperdrivePool(
     let success = false;
     let detail: string | undefined;
     try {
-      const body = (await res.json()) as { success?: boolean; errors?: Array<{ code?: number; message?: string }> };
+      const body = (await res.json()) as {
+        success?: boolean;
+        errors?: Array<{ code?: number; message?: string }>;
+      };
       success = body?.success === true;
       if (!success && Array.isArray(body?.errors) && body.errors.length > 0) {
         detail = body.errors.map((e) => `[${e.code}] ${e.message}`).join('; ');

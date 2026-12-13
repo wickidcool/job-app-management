@@ -16,7 +16,10 @@ const PROD_ENV: RecycleEnv = {
   HYPERDRIVE_RESTART_TOKEN: 'tok_test',
 };
 
-function deps(over: Partial<RecycleDeps> = {}): { deps: RecycleDeps; logs: Record<string, unknown>[] } {
+function deps(over: Partial<RecycleDeps> = {}): {
+  deps: RecycleDeps;
+  logs: Record<string, unknown>[];
+} {
   const logs: Record<string, unknown>[] = [];
   const base: RecycleDeps = {
     probe: vi.fn(async () => 'ok' as const),
@@ -35,7 +38,11 @@ describe('handleRecycleTick', () => {
     expect(action).toBe('proactive_restart');
     expect(d.restart).toHaveBeenCalledTimes(1);
     expect(d.probe).not.toHaveBeenCalled();
-    expect(logs[0]).toMatchObject({ action: 'proactive_restart', restart_ok: true, restart_http: 200 });
+    expect(logs[0]).toMatchObject({
+      action: 'proactive_restart',
+      restart_ok: true,
+      restart_http: 200,
+    });
   });
 
   it('health cron with a healthy pool does NOT restart', async () => {
@@ -89,11 +96,21 @@ describe('handleRecycleTick', () => {
 
   it('logs a failed restart without throwing', async () => {
     const { deps: d, logs } = deps({
-      restart: vi.fn(async (): Promise<RestartResult> => ({ ok: false, httpStatus: 403, detail: '[9109] bad scope' })),
+      restart: vi.fn(
+        async (): Promise<RestartResult> => ({
+          ok: false,
+          httpStatus: 403,
+          detail: '[9109] bad scope',
+        })
+      ),
     });
     const action = await handleRecycleTick(PROACTIVE_CRON, PROD_ENV, d);
     expect(action).toBe('proactive_restart');
-    expect(logs[0]).toMatchObject({ restart_ok: false, restart_http: 403, restart_detail: '[9109] bad scope' });
+    expect(logs[0]).toMatchObject({
+      restart_ok: false,
+      restart_http: 403,
+      restart_detail: '[9109] bad scope',
+    });
   });
 });
 
@@ -105,18 +122,26 @@ describe('restartHyperdrivePool', () => {
   };
 
   it('POSTs the restart endpoint with bearer auth and reports success', async () => {
-    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ success: true, result: {} }), { status: 200 }));
+    const fetchImpl = vi.fn(
+      async () => new Response(JSON.stringify({ success: true, result: {} }), { status: 200 })
+    );
     const res = await restartHyperdrivePool(resolved, fetchImpl as unknown as typeof fetch);
     expect(res).toEqual({ ok: true, httpStatus: 200, detail: undefined });
     const [url, init] = fetchImpl.mock.calls[0];
-    expect(url).toBe('https://api.cloudflare.com/client/v4/accounts/acct/hyperdrive/configs/cfg/restart');
+    expect(url).toBe(
+      'https://api.cloudflare.com/client/v4/accounts/acct/hyperdrive/configs/cfg/restart'
+    );
     expect((init as RequestInit).method).toBe('POST');
     expect((init as RequestInit).headers).toMatchObject({ Authorization: 'Bearer tok' });
   });
 
   it('reports success:false bodies as not ok with the error detail', async () => {
     const fetchImpl = vi.fn(
-      async () => new Response(JSON.stringify({ success: false, errors: [{ code: 9109, message: 'no scope' }] }), { status: 200 })
+      async () =>
+        new Response(
+          JSON.stringify({ success: false, errors: [{ code: 9109, message: 'no scope' }] }),
+          { status: 200 }
+        )
     );
     const res = await restartHyperdrivePool(resolved, fetchImpl as unknown as typeof fetch);
     expect(res.ok).toBe(false);
