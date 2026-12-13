@@ -1,5 +1,7 @@
 /// <reference types="@cloudflare/workers-types" />
+import { sql } from 'drizzle-orm';
 import { buildApp } from './app.js';
+import { getDb } from './db/client.js';
 import { closeRequestDb, createRequestContext, runInContext } from './db/context.js';
 import { isDatabaseUnreachable } from './db/connect-bound.js';
 import {
@@ -7,11 +9,50 @@ import {
   isStatementTimeout,
   isSubrequestExhaustion,
 } from './db/hyperdrive.js';
+import {
+  handleRecycleTick,
+  PROBE_TIMEOUT_MS,
+  restartHyperdrivePool,
+  type ProbeOutcome,
+} from './scheduled/hyperdrive-recycle.js';
 import type { Env } from './types/env.js';
 
 const app = buildApp();
 
 const MAX_HYPERDRIVE_RETRIES = 3;
+
+/**
+ * WIC-3082: health probe for the scheduled Hyperdrive auto-repair.
+ *
+ * Runs one `SELECT 1` through the same per-request pool the live Worker uses,
+ * under an explicit `PROBE_TIMEOUT_MS` ceiling. The ceiling is the whole point:
+ * the origin-pool wedge is a *post-connect* "waiting for an open slot in the
+ * pool" stall, which `connect-bound.ts` does not bound — so a probe that trusted
+ * the driver would hang for the full invocation limit exactly as `/api/health`
+ * does during a live wedge. `Promise.race` turns that hang into a `'wedged'`
+ * verdict within the ceiling. The pool is torn down in `finally` either way.
+ */
+async function probePoolHealth(env: Env): Promise<ProbeOutcome> {
+  const requestCtx = createRequestContext(env);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const query = runInContext(requestCtx, async () => {
+      await getDb().execute(sql`SELECT 1`);
+      return 'ok' as const;
+    });
+    const timeout = new Promise<'wedged'>((resolve) => {
+      timer = setTimeout(() => resolve('wedged'), PROBE_TIMEOUT_MS);
+    });
+    return await Promise.race([query, timeout]);
+  } catch {
+    // A thrown connect-deadline trip (or any query error) is also a failed probe.
+    return 'wedged';
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    // Best-effort teardown; never let a dangling pool outlive the probe.
+    await closeRequestDb(requestCtx);
+  }
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -95,5 +136,24 @@ export default {
     }
     // unreachable
     return new Response('Internal Server Error', { status: 500 });
+  },
+
+  /**
+   * WIC-3082: Cloudflare Cron Trigger entry for the Hyperdrive origin-pool
+   * auto-repair. Wired to two crons in wrangler.jsonc `triggers.crons` — an
+   * hourly proactive restart and an every-few-minutes health-gated recovery.
+   * All decision logic and logging lives in `handleRecycleTick`; this wrapper
+   * only injects the real collaborators (DB probe + CF restart fetch) and keeps
+   * the invocation alive until the work settles via `waitUntil`.
+   */
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    const work = handleRecycleTick(controller.cron, env, {
+      probe: () => probePoolHealth(env),
+      restart: (resolved) => restartHyperdrivePool(resolved),
+      log: (line) => console.log(JSON.stringify(line)),
+      now: () => Date.now(),
+    });
+    ctx.waitUntil(work);
+    await work;
   },
 };

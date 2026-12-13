@@ -1510,6 +1510,7 @@ jobs:
             SUPABASE_JWT_SECRET
             DATABASE_URL
             POSTHOG_API_KEY
+            HYPERDRIVE_RESTART_TOKEN
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
           # Account-scoped tokens can't enumerate /memberships; pin the account so `wrangler secret bulk` skips that lookup.
@@ -1524,6 +1525,13 @@ jobs:
           # here from the GitHub `production` environment. If POSTHOG_API_KEY is unset the
           # API's config falls back to the noop sink with a warning, so this stays safe.
           POSTHOG_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+          # WIC-3082: the scheduled Hyperdrive origin-pool auto-repair (Cloudflare Cron
+          # Trigger -> worker.ts `scheduled()` -> scheduled/hyperdrive-recycle.ts) calls
+          # the CF Hyperdrive restart API and needs a Hyperdrive:Edit token at runtime.
+          # Pushed from the SAME CLOUDFLARE_CAREERPIN_API_TOKEN the deploy already uses.
+          # SECURITY follow-up (WIC-3082): mint a dedicated Hyperdrive-scoped token so the
+          # Worker runtime does not hold the broad deploy token. Tracked for Security review.
+          HYPERDRIVE_RESTART_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
 
       # WIC-2753: authoritative post-deploy gate. Mirrors deploy-preview's "Assert
       # preview database is live" — the preceding Hyperdrive refresh is best-effort,

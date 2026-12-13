@@ -37,11 +37,15 @@
 
 name: Recycle production Hyperdrive pool
 
+# ⚠️ WIC-3082: the `schedule:` trigger was REMOVED on 2026-12-13. It was hourly
+# (`cron: "41 * * * *"`) but GitHub Actions dropped it so heavily it fired ~once
+# per 12h (measured: ~26h live on main, 1 scheduled run), leaving the origin pool
+# wedged for hours between recycles. The scheduled recovery now runs on a
+# Cloudflare Cron Trigger inside the Worker itself (reliable edge scheduler) —
+# see wrangler.jsonc `triggers.crons` and packages/api/src/scheduled/
+# hyperdrive-recycle.ts. This workflow is kept as a `workflow_dispatch`-only
+# break-glass lever for an operator to force an immediate recycle by hand.
 on:
-  schedule:
-    # Hourly, offset off the top of the hour to avoid contention with other crons.
-    # Horizon to exhaustion is measured in hours, so hourly keeps comfortable margin.
-    - cron: "41 * * * *"
   workflow_dispatch:
     inputs:
       reason:
