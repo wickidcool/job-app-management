@@ -44,7 +44,29 @@
 		// until a human mints the live Product/Price at go-live — the backend treats an
 		// empty STRIPE_PRICE_PRO as "billing not configured" and the Pro checkout is
 		// unavailable rather than erroring. Fill this in at go-live (see the checklist).
-		"STRIPE_PRICE_PRO": ""
+		"STRIPE_PRICE_PRO": "",
+		// WIC-3082: identifiers the scheduled Hyperdrive auto-repair needs to call the
+		// Cloudflare restart API. Both are NON-SECRET (a config id and an account id are
+		// identifiers, not credentials — the account id is already the repo VARIABLE
+		// CLOUDFLARE_CAREERPIN_ACCOUNT_ID). The token is the only secret and is pushed as
+		// a Worker secret by deploy.yml (HYPERDRIVE_RESTART_TOKEN). HYPERDRIVE_CONFIG_ID
+		// is the PRODUCTION config e377f340… — it MUST NOT be the env.preview id; the
+		// handler hard-refuses the preview id as defence in depth.
+		"HYPERDRIVE_CONFIG_ID": "e377f34016834bdab7f34ce2c629128d",
+		"CLOUDFLARE_ACCOUNT_ID": "23fac1cfe2cb8001183c25e5f61e7b3f"
+	},
+	// WIC-3082: Cloudflare Cron Triggers drive the Hyperdrive origin-pool auto-repair.
+	// This replaces the GitHub Actions `schedule:` in hyperdrive-pool-recycle.yml, which
+	// was dropped/delayed so heavily that an hourly cron fired ~once per 12h (measured
+	// 2026-12-13). Cloudflare's edge scheduler is reliable at minute granularity.
+	//   "41 * * * *"  -> hourly PROACTIVE restart (the proven-safe WIC-3036 cadence,
+	//                    now actually firing — prevents the pool from ever saturating)
+	//   "*/3 * * * *" -> every-3-min HEALTH probe; restarts ONLY if the pool is wedged
+	//                    (fast event-driven recovery net; MTTR bounded by this interval)
+	// See packages/api/src/scheduled/hyperdrive-recycle.ts. These apply to the top-level
+	// (production) deploy only; env.preview sets `triggers.crons: []` to stay inert.
+	"triggers": {
+		"crons": ["41 * * * *", "*/3 * * * *"]
 	},
 	// WIC-1386: production Hyperdrive binding (ADR-007 opt 1). Without this the
 	// Worker cannot reach the Supabase pooler and every authenticated route 503s.
@@ -63,6 +85,14 @@
 	"env": {
 		"preview": {
 			"name": "jobtrail-preview",
+			// WIC-3082: preview MUST NOT run the Hyperdrive recycle cron — it would
+			// restart the DEV pool on every ephemeral PR deploy. Named environments do
+			// not reliably inherit the top-level `triggers`, but an explicit empty list
+			// is unambiguous. (The handler also hard-refuses the preview config id and
+			// no-ops without HYPERDRIVE_RESTART_TOKEN, which preview is never given.)
+			"triggers": {
+				"crons": []
+			},
 			"vars": {
 				"NODE_ENV": "development",
 				// Stripe TEST-mode recurring Price id for "Careerpin Pro" on preview

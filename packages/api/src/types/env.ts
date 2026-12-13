@@ -93,6 +93,25 @@ export interface Env {
    * excluded explicitly. See `resolveConnectDeadlineMs`.
    */
   DB_CONNECT_DEADLINE_MS?: string;
+  /**
+   * WIC-3082: the production Hyperdrive config id the scheduled auto-repair
+   * restarts (`e377f340…`). Non-secret; set in `wrangler.jsonc` `vars`. The
+   * recycle handler no-ops when this is absent (e.g. a deploy before the vars
+   * landed) and hard-refuses the preview config id.
+   */
+  HYPERDRIVE_CONFIG_ID?: string;
+  /**
+   * WIC-3082: Cloudflare account id for the Hyperdrive restart API call.
+   * Non-secret identifier; set in `wrangler.jsonc` `vars`.
+   */
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  /**
+   * WIC-3082: Cloudflare API token (Hyperdrive:Edit) the scheduled auto-repair
+   * uses to POST the Hyperdrive restart endpoint. Pushed as a production Worker
+   * secret by `deploy.yml`. Absent ⇒ the recycle handler no-ops (logged), so a
+   * deploy without the secret degrades to "no auto-repair" rather than erroring.
+   */
+  HYPERDRIVE_RESTART_TOKEN?: string;
 }
 
 export interface HonoVariables {
