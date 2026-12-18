@@ -1,0 +1,195 @@
+/** Alert delivery: Resend email (primary) + Paperclip critical card (WIC-3311). */
+
+import type { Env } from './types';
+
+export type AlertKind = 'critical' | 'recovery';
+
+export interface IncidentDetails {
+  envLabel: string;
+  kind: AlertKind;
+  healthUrl: string;
+  firstFailureAt: string | null;
+  incidentDeclaredAt: string | null;
+  consecutiveFailures: number;
+  threshold: number;
+  lastSampleDetail: string;
+  nowIso: string;
+  /** Human duration string, e.g. "4m 12s", when derivable. */
+  durationText: string | null;
+}
+
+export interface DeliveryResult {
+  channel: 'email' | 'card';
+  ok: boolean;
+  info: string;
+}
+
+/**
+ * A sink the monitor calls on a state transition. Separated behind an interface so the
+ * monitor core can be tested against a fake sink with no network.
+ */
+export interface AlertSink {
+  sendEmail(details: IncidentDetails): Promise<DeliveryResult>;
+  /** Only invoked for `critical`. Recovery never files a card. */
+  fileCard(details: IncidentDetails): Promise<DeliveryResult>;
+}
+
+const DEFAULT_MENTION = '391fb7d1-0a9f-4d3a-ae11-d81e7d15215d'; // CTO
+const DEFAULT_ASSIGNEE = '288abc97-28c2-46af-9291-80506c2f285b'; // DevOps
+
+function subjectFor(d: IncidentDetails): string {
+  return d.kind === 'critical'
+    ? `[CRITICAL] ${d.envLabel} /api/health sustained wedge`
+    : `[RESOLVED] ${d.envLabel} /api/health recovered`;
+}
+
+function emailText(d: IncidentDetails): string {
+  if (d.kind === 'critical') {
+    return [
+      `SUSTAINED WEDGE on ${d.envLabel}.`,
+      ``,
+      `Target:            ${d.healthUrl}`,
+      `First failing fire: ${d.firstFailureAt ?? 'unknown'}`,
+      `Declared CRITICAL:  ${d.incidentDeclaredAt ?? d.nowIso}`,
+      `Consecutive fails:  ${d.consecutiveFailures} (threshold ${d.threshold})`,
+      d.durationText ? `Open for:          ${d.durationText}` : ``,
+      `Last sample:       ${d.lastSampleDetail}`,
+      ``,
+      `The in-Worker */3 Hyperdrive auto-repair did NOT recover this within the window.`,
+      `Manual intervention likely required (EMAXCONN pool-saturation class).`,
+    ]
+      .filter((l) => l !== ``)
+      .join('\n');
+  }
+  return [
+    `RECOVERED: ${d.envLabel} /api/health is returning 200 ok again.`,
+    ``,
+    `Target:            ${d.healthUrl}`,
+    `Incident opened:   ${d.incidentDeclaredAt ?? 'unknown'}`,
+    `Recovered at:      ${d.nowIso}`,
+    d.durationText ? `Total duration:    ${d.durationText}` : ``,
+  ]
+    .filter((l) => l !== ``)
+    .join('\n');
+}
+
+function cardBody(d: IncidentDetails): string {
+  const mention = `[@CTO](agent://${DEFAULT_MENTION})`;
+  return [
+    `## 🔴 careerpin prod sustained wedge — automated alert from careerpin-uptime-monitor`,
+    ``,
+    `${mention} — the external uptime monitor (CF Worker Cron) detected a **sustained** ${d.envLabel} \`/api/health\` wedge that the in-Worker \`*/3\` Hyperdrive auto-repair did **not** recover.`,
+    ``,
+    `- **Target:** \`${d.healthUrl}\``,
+    `- **First failing fire:** ${d.firstFailureAt ?? 'unknown'}`,
+    `- **Declared CRITICAL:** ${d.incidentDeclaredAt ?? d.nowIso}`,
+    `- **Consecutive failures:** ${d.consecutiveFailures} (threshold ${d.threshold}, ~1/min cadence)`,
+    d.durationText ? `- **Open for:** ${d.durationText}` : ``,
+    `- **Last sample:** \`${d.lastSampleDetail}\``,
+    ``,
+    `Likely EMAXCONN pool-saturation class. Check the Hyperdrive origin pool and restart if needed. This card was filed automatically; a recovery email is sent when the endpoint returns 200 ok again.`,
+  ]
+    .filter((l) => l !== ``)
+    .join('\n');
+}
+
+/** Build the real env-backed sink. */
+export function makeSink(env: Env): AlertSink {
+  return {
+    async sendEmail(d: IncidentDetails): Promise<DeliveryResult> {
+      if (!env.RESEND_API_KEY || !env.ALERT_EMAIL_FROM || !env.ALERT_EMAIL_TO) {
+        return {
+          channel: 'email',
+          ok: false,
+          info: 'email not configured (RESEND_API_KEY/ALERT_EMAIL_FROM/ALERT_EMAIL_TO)',
+        };
+      }
+      try {
+        const res = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${env.RESEND_API_KEY}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: env.ALERT_EMAIL_FROM,
+            to: [env.ALERT_EMAIL_TO],
+            subject: subjectFor(d),
+            text: emailText(d),
+          }),
+        });
+        const ok = res.ok;
+        return {
+          channel: 'email',
+          ok,
+          info: ok ? `sent (${res.status})` : `resend ${res.status}: ${await res.text()}`,
+        };
+      } catch (err) {
+        return { channel: 'email', ok: false, info: `error: ${(err as Error).message}` };
+      }
+    },
+
+    async fileCard(d: IncidentDetails): Promise<DeliveryResult> {
+      // Preferred: routine webhook (capability URL, no long-lived agent key embedded).
+      if (env.PAPERCLIP_WEBHOOK_URL) {
+        try {
+          const headers: Record<string, string> = { 'content-type': 'application/json' };
+          if (env.PAPERCLIP_WEBHOOK_TOKEN) {
+            headers.authorization = `Bearer ${env.PAPERCLIP_WEBHOOK_TOKEN}`;
+          }
+          const res = await fetch(env.PAPERCLIP_WEBHOOK_URL, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              title: `[AUTO] careerpin prod sustained /api/health wedge (${d.incidentDeclaredAt ?? d.nowIso})`,
+              body: cardBody(d),
+              priority: 'critical',
+              firstFailureAt: d.firstFailureAt,
+              incidentDeclaredAt: d.incidentDeclaredAt,
+              consecutiveFailures: d.consecutiveFailures,
+              lastSample: d.lastSampleDetail,
+            }),
+          });
+          const ok = res.ok;
+          return {
+            channel: 'card',
+            ok,
+            info: ok ? `webhook ok (${res.status})` : `webhook ${res.status}: ${await res.text()}`,
+          };
+        } catch (err) {
+          return { channel: 'card', ok: false, info: `webhook error: ${(err as Error).message}` };
+        }
+      }
+
+      // Fallback: scoped API key → create an issue directly.
+      if (env.PAPERCLIP_API_URL && env.PAPERCLIP_COMPANY_ID && env.PAPERCLIP_API_KEY) {
+        try {
+          const base = env.PAPERCLIP_API_URL.replace(/\/$/, '').replace(/\/api$/, '');
+          const res = await fetch(`${base}/api/companies/${env.PAPERCLIP_COMPANY_ID}/issues`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${env.PAPERCLIP_API_KEY}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              title: `[AUTO] careerpin prod sustained /api/health wedge (${d.incidentDeclaredAt ?? d.nowIso})`,
+              description: cardBody(d),
+              priority: 'critical',
+              assigneeAgentId: env.CRITICAL_ASSIGNEE_AGENT_ID || DEFAULT_ASSIGNEE,
+            }),
+          });
+          const ok = res.ok;
+          return {
+            channel: 'card',
+            ok,
+            info: ok ? `api ok (${res.status})` : `api ${res.status}: ${await res.text()}`,
+          };
+        } catch (err) {
+          return { channel: 'card', ok: false, info: `api error: ${(err as Error).message}` };
+        }
+      }
+
+      return { channel: 'card', ok: false, info: 'card filing not configured (no webhook or API key)' };
+    },
+  };
+}

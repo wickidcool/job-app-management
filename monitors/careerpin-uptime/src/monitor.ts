@@ -1,0 +1,132 @@
+/** Core monitor logic: sample → update KV state → decide alerts (WIC-3311). */
+
+import { classify, type Sample, type SampleOutcome } from './classify';
+import type { AlertSink, DeliveryResult, IncidentDetails } from './alert';
+import { INCIDENT_KEY, defaultState, type Env, type IncidentState } from './types';
+import { resolveProbeConfig } from './probe';
+
+const DEFAULT_THRESHOLD = 4;
+
+export interface RunDeps {
+  sample: () => Promise<Sample>;
+  sink: AlertSink;
+  now: () => Date;
+}
+
+export type RunAction = 'none' | 'critical_declared' | 'recovered';
+
+export interface RunResult {
+  outcome: SampleOutcome;
+  action: RunAction;
+  state: IncidentState;
+  deliveries: DeliveryResult[];
+  sampleDetail: string;
+}
+
+export function resolveThreshold(env: Env): number {
+  const n = Number(env.FAILURE_THRESHOLD);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : DEFAULT_THRESHOLD;
+}
+
+async function readState(store: KVNamespace): Promise<IncidentState> {
+  try {
+    const raw = await store.get(INCIDENT_KEY);
+    if (!raw) return defaultState();
+    const parsed = JSON.parse(raw) as Partial<IncidentState>;
+    return { ...defaultState(), ...parsed };
+  } catch {
+    return defaultState();
+  }
+}
+
+function durationText(fromIso: string | null, now: Date): string | null {
+  if (!fromIso) return null;
+  const start = Date.parse(fromIso);
+  if (!Number.isFinite(start)) return null;
+  const secs = Math.max(0, Math.round((now.getTime() - start) / 1000));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+/**
+ * Run one monitor fire. Pure w.r.t. injected deps (sampler / sink / clock) so it is
+ * fully testable without network or a real KV. State is persisted to `store` on exit.
+ *
+ * De-dup invariant: an alert email + card is sent EXACTLY on the false→true
+ * `incidentOpen` transition, and a single recovery email EXACTLY on true→false.
+ * Every other fire (below threshold, or already-open) only advances the counter.
+ */
+export async function runCheck(env: Env, store: KVNamespace, deps: RunDeps): Promise<RunResult> {
+  const threshold = resolveThreshold(env);
+  const { url } = resolveProbeConfig(env);
+  const envLabel = env.ENV_LABEL || 'careerpin prod';
+  const prev = await readState(store);
+
+  const sample = await deps.sample();
+  const outcome = classify(sample);
+  const now = deps.now();
+  const nowIso = now.toISOString();
+
+  const deliveries: DeliveryResult[] = [];
+  let action: RunAction = 'none';
+  let next: IncidentState;
+
+  const baseDetails = (
+    kind: IncidentDetails['kind'],
+    consecutive: number,
+    firstFailureAt: string | null,
+    incidentDeclaredAt: string | null,
+    startForDuration: string | null
+  ): IncidentDetails => ({
+    envLabel,
+    kind,
+    healthUrl: url,
+    firstFailureAt,
+    incidentDeclaredAt,
+    consecutiveFailures: consecutive,
+    threshold,
+    lastSampleDetail: sample.detail,
+    nowIso,
+    durationText: durationText(startForDuration, now),
+  });
+
+  if (outcome === 'healthy') {
+    if (prev.incidentOpen) {
+      action = 'recovered';
+      deliveries.push(
+        await deps.sink.sendEmail(
+          baseDetails('recovery', prev.consecutiveFailures, prev.firstFailureAt, prev.incidentDeclaredAt, prev.incidentDeclaredAt)
+        )
+      );
+    }
+    next = defaultState();
+  } else {
+    const consecutive = prev.consecutiveFailures + 1;
+    const firstFailureAt = prev.firstFailureAt ?? nowIso;
+
+    if (!prev.incidentOpen && consecutive >= threshold) {
+      action = 'critical_declared';
+      const details = baseDetails('critical', consecutive, firstFailureAt, nowIso, firstFailureAt);
+      deliveries.push(await deps.sink.sendEmail(details));
+      deliveries.push(await deps.sink.fileCard(details));
+      next = {
+        consecutiveFailures: consecutive,
+        incidentOpen: true,
+        firstFailureAt,
+        incidentDeclaredAt: nowIso,
+      };
+    } else {
+      // Below threshold, or an incident is already open: advance the counter only.
+      next = {
+        consecutiveFailures: consecutive,
+        incidentOpen: prev.incidentOpen,
+        firstFailureAt,
+        incidentDeclaredAt: prev.incidentDeclaredAt,
+      };
+    }
+  }
+
+  await store.put(INCIDENT_KEY, JSON.stringify(next));
+  return { outcome, action, state: next, deliveries, sampleDetail: sample.detail };
+}
