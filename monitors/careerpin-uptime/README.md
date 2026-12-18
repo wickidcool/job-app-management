@@ -26,6 +26,18 @@ Alignment: this monitor only alarms when the in-Worker `*/3` Hyperdrive auto-rep
 (WIC-3082) does **not** recover a sustained wedge (e.g. the EMAXCONN pool-saturation
 class).
 
+### Delivery & consistency guarantees
+
+- **No silently-missed alert.** The incident is marked open (which arms per-fire de-dup)
+  only after **at least one** channel (email or card) delivers. If both fail at the
+  threshold-crossing minute, the next fire re-attempts — a transient Resend/webhook hiccup
+  delays the alert by a fire, it never drops it.
+- **KV eventual consistency (accepted limitation).** Workers KV is edge-cached (min
+  `cacheTtl` 60s) and not globally read-your-write, so at the 1/min cadence a fire may read
+  a slightly stale counter/flag. The de-dup gate plus the retry path bound the worst case to
+  a possible **duplicate** alert (or a one-fire-late declaration), never a missed one. Full
+  elimination would need a Durable Object — overkill for a 1/min single-key alarm.
+
 ## Layout
 
 | file | role |
@@ -40,7 +52,10 @@ class).
 ## Config
 
 Non-secret, in `wrangler.jsonc` `vars`: `HEALTH_URL`, `FAILURE_THRESHOLD`,
-`PROBE_TIMEOUT_MS`, `ENV_LABEL`, `CRITICAL_MENTION_AGENT_ID`, `CRITICAL_ASSIGNEE_AGENT_ID`.
+`PROBE_TIMEOUT_MS`, `ENV_LABEL`, `CRITICAL_MENTION_AGENT_ID`, `CRITICAL_ASSIGNEE_AGENT_ID`,
+`DEBUG_ENDPOINT` (set `"1"` to expose the `fetch` state-debug endpoint; **off by default**
+so the public `*.workers.dev` URL does not leak incident state — enable only temporarily
+for verification).
 
 Secrets, via `wrangler secret put` (never committed — see `.dev.vars.example`):
 `RESEND_API_KEY`, `ALERT_EMAIL_FROM`, `ALERT_EMAIL_TO`, and **one** card path —

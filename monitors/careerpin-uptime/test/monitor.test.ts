@@ -181,4 +181,76 @@ describe('runCheck — incident lifecycle', () => {
     expect(r.outcome).toBe('healthy');
     expect(r.state.consecutiveFailures).toBe(0);
   });
+
+  it('per-incident dedup — a second wedge after recovery re-alerts with a fresh card', async () => {
+    const { sink, emails, cards } = recordingSink();
+    for (let i = 0; i < 4; i++) await fire(sink, ERR500); // incident 1 → critical
+    await fire(sink, HEALTHY); // recovery 1
+    expect(emails).toHaveLength(2);
+    expect(cards).toHaveLength(1);
+    for (let i = 0; i < 4; i++) await fire(sink, ERR500); // incident 2 → fresh critical
+    const rec2 = await fire(sink, HEALTHY); // recovery 2
+    expect(rec2.action).toBe('recovered');
+    expect(cards).toHaveLength(2); // a NEW card for the new incident
+    expect(emails).toHaveLength(4); // crit1, rec1, crit2, rec2
+  });
+
+  it('item 1 — both channels failing at threshold does NOT open the incident; next fire retries and alerts once', async () => {
+    // A sink whose delivery can be toggled from failing to succeeding.
+    let deliver = false;
+    const emails: IncidentDetails[] = [];
+    const cards: IncidentDetails[] = [];
+    const sink: AlertSink = {
+      async sendEmail(d) {
+        if (deliver) emails.push(d);
+        return { channel: 'email', ok: deliver, info: deliver ? 'ok' : 'boom' };
+      },
+      async fileCard(d) {
+        if (deliver) cards.push(d);
+        return { channel: 'card', ok: deliver, info: deliver ? 'ok' : 'boom' };
+      },
+    };
+
+    // fire 4 crosses the threshold but BOTH channels fail → incident must stay closed so a
+    // later fire can retry, rather than de-duping an alert nobody ever received.
+    for (let i = 0; i < 3; i++) await fire(sink, ERR500);
+    const r4 = await fire(sink, ERR500);
+    expect(r4.action).toBe('critical_delivery_failed');
+    expect(r4.state.incidentOpen).toBe(false);
+    expect(r4.state.incidentDeclaredAt).toBeNull();
+    expect(r4.state.consecutiveFailures).toBe(4);
+    expect(emails).toHaveLength(0);
+    expect(cards).toHaveLength(0);
+
+    // next fire, delivery now works → the retry declares CRITICAL exactly once.
+    deliver = true;
+    const r5 = await fire(sink, ERR500);
+    expect(r5.action).toBe('critical_declared');
+    expect(r5.state.incidentOpen).toBe(true);
+    expect(emails).toHaveLength(1);
+    expect(cards).toHaveLength(1);
+
+    // subsequent failing fire is de-duped (no second alert).
+    const r6 = await fire(sink, ERR500);
+    expect(r6.action).toBe('none');
+    expect(emails).toHaveLength(1);
+    expect(cards).toHaveLength(1);
+  });
+
+  it('item 1 — a single successful channel (email ok, card down) still opens the incident', async () => {
+    const emails: IncidentDetails[] = [];
+    const sink: AlertSink = {
+      async sendEmail(d) {
+        emails.push(d);
+        return { channel: 'email', ok: true, info: 'ok' };
+      },
+      async fileCard() {
+        return { channel: 'card', ok: false, info: 'webhook 503' };
+      },
+    };
+    for (let i = 0; i < 4; i++) await fire(sink, ERR500);
+    const raw = await kv.get('incident');
+    expect(JSON.parse(raw!).incidentOpen).toBe(true);
+    expect(emails).toHaveLength(1); // the alert reached the operator via ≥1 channel
+  });
 });

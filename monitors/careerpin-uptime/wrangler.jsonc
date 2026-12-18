@@ -33,7 +33,10 @@
 		"PROBE_TIMEOUT_MS": "10000",
 		"ENV_LABEL": "careerpin prod",
 		"CRITICAL_MENTION_AGENT_ID": "391fb7d1-0a9f-4d3a-ae11-d81e7d15215d",
-		"CRITICAL_ASSIGNEE_AGENT_ID": "288abc97-28c2-46af-9291-80506c2f285b"
+		"CRITICAL_ASSIGNEE_AGENT_ID": "288abc97-28c2-46af-9291-80506c2f285b",
+		// State-debug `fetch` endpoint is OFF by default so the public *.workers.dev URL does
+		// not leak incident state. Flip to "1" temporarily for post-deploy verification.
+		"DEBUG_ENDPOINT": "0"
 	},
 
 	"observability": {

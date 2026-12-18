@@ -17,6 +17,12 @@ export interface Env {
   CRITICAL_ASSIGNEE_AGENT_ID?: string;
   /** Human label for the environment, used in alert subjects. Default: "careerpin prod". */
   ENV_LABEL?: string;
+  /**
+   * Opt-in for the `fetch` state-debug endpoint. Off by default: the live Worker URL would
+   * otherwise expose incident state (no secrets) to anyone who finds it. Set to "1" to expose
+   * it, e.g. temporarily during post-deploy verification. Default: disabled → 404.
+   */
+  DEBUG_ENDPOINT?: string;
 
   // --- Secrets (wrangler secret put; never committed) ---
   /** Resend API key. Required to send email alerts. */

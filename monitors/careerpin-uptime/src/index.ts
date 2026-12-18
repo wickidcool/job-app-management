@@ -39,9 +39,14 @@ export default {
 
   /**
    * Non-secret debug surface: returns the current incident state as JSON. Useful for
-   * verifying the alarm end-to-end. Exposes no secrets.
+   * verifying the alarm end-to-end. Exposes no secrets, but is OFF by default so the public
+   * `*.workers.dev` URL does not leak incident state — enable with the `DEBUG_ENDPOINT=1`
+   * var (e.g. temporarily during post-deploy verification). See WIC-3313 review item 5.
    */
   async fetch(_req: Request, env: Env): Promise<Response> {
+    if (env.DEBUG_ENDPOINT !== '1') {
+      return new Response('not found', { status: 404 });
+    }
     let state = defaultState();
     try {
       const raw = await env.MONITOR_STATE.get(INCIDENT_KEY);

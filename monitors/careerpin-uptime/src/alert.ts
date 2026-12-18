@@ -44,38 +44,43 @@ function subjectFor(d: IncidentDetails): string {
 }
 
 function emailText(d: IncidentDetails): string {
+  // Built by conditional push (not a blanket blank-line filter) so intended blank spacer
+  // lines survive while the OPTIONAL duration line is omitted when absent (WIC-3313 item 3).
   if (d.kind === 'critical') {
-    return [
+    const lines = [
       `SUSTAINED WEDGE on ${d.envLabel}.`,
       ``,
       `Target:            ${d.healthUrl}`,
       `First failing fire: ${d.firstFailureAt ?? 'unknown'}`,
       `Declared CRITICAL:  ${d.incidentDeclaredAt ?? d.nowIso}`,
       `Consecutive fails:  ${d.consecutiveFailures} (threshold ${d.threshold})`,
-      d.durationText ? `Open for:          ${d.durationText}` : ``,
+    ];
+    if (d.durationText) lines.push(`Open for:          ${d.durationText}`);
+    lines.push(
       `Last sample:       ${d.lastSampleDetail}`,
       ``,
       `The in-Worker */3 Hyperdrive auto-repair did NOT recover this within the window.`,
-      `Manual intervention likely required (EMAXCONN pool-saturation class).`,
-    ]
-      .filter((l) => l !== ``)
-      .join('\n');
+      `Manual intervention likely required (EMAXCONN pool-saturation class).`
+    );
+    return lines.join('\n');
   }
-  return [
+  const lines = [
     `RECOVERED: ${d.envLabel} /api/health is returning 200 ok again.`,
     ``,
     `Target:            ${d.healthUrl}`,
     `Incident opened:   ${d.incidentDeclaredAt ?? 'unknown'}`,
     `Recovered at:      ${d.nowIso}`,
-    d.durationText ? `Total duration:    ${d.durationText}` : ``,
-  ]
-    .filter((l) => l !== ``)
-    .join('\n');
+  ];
+  if (d.durationText) lines.push(`Total duration:    ${d.durationText}`);
+  return lines.join('\n');
 }
 
-function cardBody(d: IncidentDetails): string {
-  const mention = `[@CTO](agent://${DEFAULT_MENTION})`;
-  return [
+function cardBody(d: IncidentDetails, mentionId: string): string {
+  // The @-mention links by agent id; the bracket label is display-only. Keep the "CTO" label
+  // truthful only when the id is the default CTO, else a neutral label (WIC-3313 item 4).
+  const mentionLabel = mentionId === DEFAULT_MENTION ? 'CTO' : 'on-call';
+  const mention = `[@${mentionLabel}](agent://${mentionId})`;
+  const lines = [
     `## 🔴 careerpin prod sustained wedge — automated alert from careerpin-uptime-monitor`,
     ``,
     `${mention} — the external uptime monitor (CF Worker Cron) detected a **sustained** ${d.envLabel} \`/api/health\` wedge that the in-Worker \`*/3\` Hyperdrive auto-repair did **not** recover.`,
@@ -84,17 +89,19 @@ function cardBody(d: IncidentDetails): string {
     `- **First failing fire:** ${d.firstFailureAt ?? 'unknown'}`,
     `- **Declared CRITICAL:** ${d.incidentDeclaredAt ?? d.nowIso}`,
     `- **Consecutive failures:** ${d.consecutiveFailures} (threshold ${d.threshold}, ~1/min cadence)`,
-    d.durationText ? `- **Open for:** ${d.durationText}` : ``,
+  ];
+  if (d.durationText) lines.push(`- **Open for:** ${d.durationText}`);
+  lines.push(
     `- **Last sample:** \`${d.lastSampleDetail}\``,
     ``,
-    `Likely EMAXCONN pool-saturation class. Check the Hyperdrive origin pool and restart if needed. This card was filed automatically; a recovery email is sent when the endpoint returns 200 ok again.`,
-  ]
-    .filter((l) => l !== ``)
-    .join('\n');
+    `Likely EMAXCONN pool-saturation class. Check the Hyperdrive origin pool and restart if needed. This card was filed automatically; a recovery email is sent when the endpoint returns 200 ok again.`
+  );
+  return lines.join('\n');
 }
 
 /** Build the real env-backed sink. */
 export function makeSink(env: Env): AlertSink {
+  const mentionId = env.CRITICAL_MENTION_AGENT_ID || DEFAULT_MENTION;
   return {
     async sendEmail(d: IncidentDetails): Promise<DeliveryResult> {
       if (!env.RESEND_API_KEY || !env.ALERT_EMAIL_FROM || !env.ALERT_EMAIL_TO) {
@@ -142,7 +149,7 @@ export function makeSink(env: Env): AlertSink {
             headers,
             body: JSON.stringify({
               title: `[AUTO] careerpin prod sustained /api/health wedge (${d.incidentDeclaredAt ?? d.nowIso})`,
-              body: cardBody(d),
+              body: cardBody(d, mentionId),
               priority: 'critical',
               firstFailureAt: d.firstFailureAt,
               incidentDeclaredAt: d.incidentDeclaredAt,
@@ -173,7 +180,7 @@ export function makeSink(env: Env): AlertSink {
             },
             body: JSON.stringify({
               title: `[AUTO] careerpin prod sustained /api/health wedge (${d.incidentDeclaredAt ?? d.nowIso})`,
-              description: cardBody(d),
+              description: cardBody(d, mentionId),
               priority: 'critical',
               assigneeAgentId: env.CRITICAL_ASSIGNEE_AGENT_ID || DEFAULT_ASSIGNEE,
             }),
