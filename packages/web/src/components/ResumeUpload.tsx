@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import type { ParsedResume, UploadState, UploadProgress } from '../types/resume';
 import { apiClient } from '../services/api';
 import { track, getSessionId } from '../services/analytics';
@@ -13,12 +13,62 @@ interface ResumeUploadProps {
 }
 
 const DEFAULT_MAX_SIZE_MB = 10;
-const DEFAULT_ACCEPTED_FORMATS = ['.pdf', '.docx', '.txt'];
+// Aligned with the backend allow-list (packages/api/src/routes/resumes.ts): only PDF and
+// DOCX are accepted server-side, so `.txt` was a false promise — it passed client
+// validation and the `accept` filter, then failed with a 415 the component used to swallow
+// into an infinite spinner (WIC-3341). Drop it here so the picker and client validation
+// match what the server will actually take.
+const DEFAULT_ACCEPTED_FORMATS = ['.pdf', '.docx'];
 const ACCEPTED_MIME_TYPES = [
   'application/pdf',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  'text/plain',
 ];
+
+// The server upload parses the resume synchronously (heavy PDF/DOCX extraction + AI), so a
+// slow backend can leave the XHR open indefinitely. Without a ceiling the component is pinned
+// on the "Analyzing resume…" spinner forever when the server stalls (the SEV-1 EMAXCONN
+// outage presented exactly this way — see WIC-3340 / WIC-3261). Cap it at a value generous
+// enough for a real parse but finite, so a stalled request surfaces as an error.
+const UPLOAD_TIMEOUT_MS = 120_000;
+
+/**
+ * Build a human-readable message for a failed upload from the HTTP status and, when present,
+ * the server's `{ error: { code, message } }` body. Prefers the server message; falls back to
+ * status-class guidance so the user always gets something actionable instead of a stuck
+ * spinner.
+ */
+function messageForUploadFailure(
+  status: number,
+  responseText: string,
+  maxFileSizeMB: number
+): string {
+  let serverMessage: string | undefined;
+  try {
+    const body = JSON.parse(responseText);
+    serverMessage = body?.error?.message ?? body?.message;
+  } catch {
+    // Non-JSON error body (e.g. an HTML 502 from an edge proxy) — fall through to status text.
+  }
+
+  if (status === 415) {
+    return serverMessage ?? 'We accept PDF and DOCX files. Please upload one of those formats.';
+  }
+  if (status === 413) {
+    return (
+      serverMessage ?? `That file is too large. Please upload a resume under ${maxFileSizeMB}MB.`
+    );
+  }
+  if (status === 401 || status === 403) {
+    return 'Your session has expired. Please sign in again and retry.';
+  }
+  if (status === 429) {
+    return serverMessage ?? 'Too many uploads right now. Please wait a moment and retry.';
+  }
+  if (status >= 500) {
+    return 'The server is busy right now. Please retry in a moment.';
+  }
+  return serverMessage ?? `Upload failed (status ${status}). Please try again.`;
+}
 
 export function ResumeUpload({
   onUploadComplete,
@@ -40,10 +90,11 @@ export function ResumeUpload({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const uploadStartTimeRef = useRef<number>(0);
-
-  useEffect(() => {
-    console.log('[ResumeUpload] uploadState changed to:', uploadState);
-  }, [uploadState]);
+  // The last file that actually reached upload, so the error state's "Try Again" can re-send
+  // it directly instead of making the user re-pick — the point of a retry affordance for a
+  // transient 5xx/timeout/network failure (WIC-3341, UI/UX review WIC-3344). Cleared on a
+  // client-side validation failure, where re-sending the same rejected file is pointless.
+  const lastFileRef = useRef<File | null>(null);
 
   const validateFile = useCallback(
     (file: File): string | null => {
@@ -66,9 +117,8 @@ export function ResumeUpload({
 
   const uploadFile = useCallback(
     async (file: File) => {
-      console.log('[ResumeUpload] Starting upload for file:', file.name);
+      lastFileRef.current = file;
       setFileName(file.name);
-      console.log('[ResumeUpload] Setting uploadState to uploading');
       setUploadState('uploading');
       setProgress({ bytesUploaded: 0, totalBytes: file.size, percentage: 0 });
       uploadStartTimeRef.current = Date.now();
@@ -78,13 +128,22 @@ export function ResumeUpload({
 
       abortControllerRef.current = new AbortController();
 
+      // Route any failure to the visible error state. The XHR event listeners below run
+      // asynchronously, AFTER the synchronous try/catch has already returned, so a `throw`
+      // from inside them is uncaught and the component hangs forever on the processing
+      // spinner (WIC-3341). Every failure path must call this instead of throwing.
+      const fail = (message: string) => {
+        setErrorMessage(message);
+        setUploadState('error');
+        onUploadError(new Error(message));
+      };
+
       try {
         const xhr = new XMLHttpRequest();
 
         xhr.upload.addEventListener('progress', (e) => {
           if (e.lengthComputable) {
             const percentage = Math.round((e.loaded / e.total) * 100);
-            console.log('[ResumeUpload] Upload progress:', percentage + '%');
             setProgress({
               bytesUploaded: e.loaded,
               totalBytes: e.total,
@@ -93,59 +152,53 @@ export function ResumeUpload({
 
             // Transition to processing state when upload reaches 100%
             if (percentage === 100) {
-              console.log('[ResumeUpload] Upload complete, transitioning to processing state');
               setUploadState('processing');
             }
           }
         });
 
         xhr.addEventListener('load', () => {
-          console.log('[ResumeUpload] XHR load event fired, status:', xhr.status);
           if (xhr.status >= 200 && xhr.status < 300) {
             // Ensure processing state is visible for at least 800ms
             const MIN_PROCESSING_DISPLAY_MS = 800;
             const elapsedTime = Date.now() - uploadStartTimeRef.current;
             const remainingTime = Math.max(0, MIN_PROCESSING_DISPLAY_MS - elapsedTime);
 
-            console.log(
-              '[ResumeUpload] Processing complete, elapsed time:',
-              elapsedTime,
-              'ms, waiting',
-              remainingTime,
-              'ms more'
-            );
-
             setTimeout(() => {
-              const response = JSON.parse(xhr.responseText);
-              // API returns { resume: { id, uploadedAt, ... }, experiences: [...], ... }
-              const resumeId = response.resume?.id ?? response.id;
-              const uploadedAt = response.resume?.uploadedAt ?? response.uploadedAt;
-              console.log('[ResumeUpload] Upload response debug:', {
-                resumeId,
-                experienceCount: (response.experiences || []).length,
-                parseDebug: response.parseDebug,
-              });
-              const parsed: ParsedResume = {
-                id: resumeId,
-                fileName: file.name,
-                uploadedAt: new Date(uploadedAt),
-                parsedExperiences: response.experiences || [],
-                education: response.education || [],
-                skills: response.skills || [],
-              };
+              // A 2xx with a non-JSON (or unexpected) body must surface as an error rather
+              // than throw out of this timer callback, where nothing can catch it (WIC-3341).
+              try {
+                const response = JSON.parse(xhr.responseText);
+                // API returns { resume: { id, uploadedAt, ... }, experiences: [...], ... }
+                const resumeId = response.resume?.id ?? response.id;
+                const uploadedAt = response.resume?.uploadedAt ?? response.uploadedAt;
+                const parsed: ParsedResume = {
+                  id: resumeId,
+                  fileName: file.name,
+                  uploadedAt: new Date(uploadedAt),
+                  parsedExperiences: response.experiences || [],
+                  education: response.education || [],
+                  skills: response.skills || [],
+                };
 
-              setParsedData(parsed);
-              console.log('[ResumeUpload] Setting uploadState to complete');
-              setUploadState('complete');
-              onUploadComplete(resumeId, parsed);
+                setParsedData(parsed);
+                setUploadState('complete');
+                onUploadComplete(resumeId, parsed);
+              } catch {
+                fail('We could not read the server response. Please try again.');
+              }
             }, remainingTime);
           } else {
-            throw new Error(`Upload failed with status ${xhr.status}`);
+            fail(messageForUploadFailure(xhr.status, xhr.responseText, maxFileSizeMB));
           }
         });
 
         xhr.addEventListener('error', () => {
-          throw new Error('Upload failed. Check your connection.');
+          fail('Upload failed. Check your connection and try again.');
+        });
+
+        xhr.addEventListener('timeout', () => {
+          fail('The upload timed out. The server may be busy — please retry in a moment.');
         });
 
         xhr.addEventListener('abort', () => {
@@ -155,6 +208,9 @@ export function ResumeUpload({
 
         const token = await apiClient.config.getAuthToken();
         xhr.open('POST', `${apiClient.config.baseURL}/resumes/upload`);
+        // Arm the stall guard so a backend that never responds surfaces as an error via the
+        // `timeout` listener above instead of an infinite spinner (WIC-3341).
+        xhr.timeout = UPLOAD_TIMEOUT_MS;
         if (token) {
           xhr.setRequestHeader('Authorization', `Bearer ${token}`);
         }
@@ -164,13 +220,14 @@ export function ResumeUpload({
         xhr.setRequestHeader('X-Session-Id', getSessionId());
         xhr.send(formData);
       } catch (error) {
+        // Synchronous setup failures (e.g. the auth-token fetch rejecting, or xhr.open
+        // throwing). Asynchronous transport/response failures are handled by the XHR
+        // listeners above, which call `fail` directly.
         const message = error instanceof Error ? error.message : 'Upload failed';
-        setErrorMessage(message);
-        setUploadState('error');
-        onUploadError(error instanceof Error ? error : new Error(message));
+        fail(message);
       }
     },
-    [onUploadComplete, onUploadError]
+    [onUploadComplete, onUploadError, maxFileSizeMB]
   );
 
   const handleFileSelect = useCallback(
@@ -187,6 +244,9 @@ export function ResumeUpload({
           file_mime_type: file.type,
           file_size_bytes: file.size,
         });
+        // A file we rejected client-side must not be re-sent by "Try Again" — clear the
+        // retained file so the error state falls back to a reset instead (WIC-3344).
+        lastFileRef.current = null;
         setErrorMessage(validationError);
         setUploadState('error');
         return;
@@ -245,10 +305,25 @@ export function ResumeUpload({
     setFileName('');
   }, []);
 
-  const handleRetry = useCallback(() => {
-    setUploadState('empty');
+  // Reset to the empty drop zone so the user can pick a different file. Also the fallback for
+  // "Try Again" when there is no retained file (a client-side validation rejection).
+  const handleReset = useCallback(() => {
     setErrorMessage('');
+    setFileName('');
+    setUploadState('empty');
   }, []);
+
+  // "Try Again" re-sends the file that failed, rather than making the user re-pick it — the
+  // common case here is a transient 5xx/timeout/network failure (WIC-3341 / WIC-3344). If no
+  // file is retained (the error was a client-side validation rejection), fall back to a reset.
+  const handleTryAgain = useCallback(() => {
+    const file = lastFileRef.current;
+    if (file) {
+      uploadFile(file);
+    } else {
+      handleReset();
+    }
+  }, [uploadFile, handleReset]);
 
   const handleUploadNew = useCallback(() => {
     if (parsedData) {
@@ -433,14 +508,16 @@ export function ResumeUpload({
           <div className="text-sm text-red-600 mb-4">{errorMessage}</div>
           <div className="flex gap-3">
             <button
-              onClick={handleRetry}
-              className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors"
+              type="button"
+              onClick={handleTryAgain}
+              className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2"
             >
               Try Again
             </button>
             <button
-              onClick={handleRetry}
-              className="px-4 py-2 border border-neutral-300 text-neutral-700 rounded-lg hover:bg-neutral-50 transition-colors"
+              type="button"
+              onClick={handleReset}
+              className="px-4 py-2 border border-neutral-300 text-neutral-700 rounded-lg hover:bg-neutral-50 transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2"
             >
               Upload Different File
             </button>
