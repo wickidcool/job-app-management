@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 
 import { ResumeUpload } from './ResumeUpload';
 
@@ -46,7 +46,9 @@ class FakeXHR {
   }
   open() {}
   setRequestHeader() {}
-  send() {}
+  send() {
+    sendCount += 1;
+  }
   abort() {}
 
   /** Fire an event the component registered on the XHR itself (load/error/timeout/abort). */
@@ -60,12 +62,14 @@ class FakeXHR {
 }
 
 let currentXHR: FakeXHR;
+let sendCount = 0;
 function registerXHR(xhr: FakeXHR) {
   currentXHR = xhr;
 }
 const OriginalXHR = globalThis.XMLHttpRequest;
 
 beforeEach(() => {
+  sendCount = 0;
   globalThis.XMLHttpRequest = FakeXHR as unknown as typeof XMLHttpRequest;
 });
 
@@ -162,5 +166,58 @@ describe('ResumeUpload error handling (WIC-3341)', () => {
   it('arms a finite XHR timeout so a stalled backend cannot hang forever', async () => {
     await startUpload();
     expect(currentXHR.timeout).toBeGreaterThan(0);
+  });
+
+  it('re-sends the same file when "Try Again" is pressed after a transient failure (WIC-3344)', async () => {
+    await startUpload();
+    expect(sendCount).toBe(1);
+
+    // Transient server-busy failure.
+    currentXHR.status = 503;
+    currentXHR.fire('load');
+    await screen.findByRole('alert');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
+
+    // The retained file is re-uploaded (a second send) rather than dropping the user back to
+    // the empty picker and forcing a re-pick.
+    await waitFor(() => expect(sendCount).toBe(2));
+    expect(screen.queryByText('Drag & drop your resume here')).not.toBeInTheDocument();
+  });
+
+  it('"Upload Different File" resets to the empty drop zone without re-sending (WIC-3344)', async () => {
+    await startUpload();
+    expect(sendCount).toBe(1);
+
+    currentXHR.status = 503;
+    currentXHR.fire('load');
+    await screen.findByRole('alert');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Upload Different File' }));
+
+    // Back to the empty picker, and no second upload was fired.
+    expect(await screen.findByText('Drag & drop your resume here')).toBeInTheDocument();
+    expect(sendCount).toBe(1);
+  });
+
+  it('falls back to a reset when "Try Again" has no retained file (validation rejection)', async () => {
+    const onUploadError = vi.fn();
+    const view = render(<ResumeUpload onUploadComplete={vi.fn()} onUploadError={onUploadError} />);
+    const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+
+    // A .txt file is rejected client-side before any upload is attempted.
+    const txt = new File(['x'], 'resume.txt', { type: 'text/plain' });
+    Object.defineProperty(txt, 'size', { value: 1024, configurable: true });
+    Object.defineProperty(input, 'files', { value: [txt], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await screen.findByRole('alert');
+    expect(sendCount).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }));
+
+    // No retained file, so this resets rather than re-sending the rejected file.
+    expect(await screen.findByText('Drag & drop your resume here')).toBeInTheDocument();
+    expect(sendCount).toBe(0);
   });
 });
