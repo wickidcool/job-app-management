@@ -1,0 +1,20 @@
+# careerpin-uptime-monitor secrets (WIC-3311).
+# Local dev: copy to `.dev.vars` (gitignored). Prod: set each with `wrangler secret put <NAME>`.
+# NEVER commit real values.
+
+# --- Email alert (primary, platform-independent alarm) ---
+RESEND_API_KEY=re_xxxxxxxxxxxxxxxxxxxx
+ALERT_EMAIL_FROM=careerpin-uptime@wickidcool.com
+ALERT_EMAIL_TO=al@wickidcool.com
+
+# --- Paperclip critical-card filing: choose ONE path ---
+# Preferred (least-privilege): a routine webhook URL whose firing files the critical card.
+PAPERCLIP_WEBHOOK_URL=
+# Optional shared secret if the routine webhook requires a bearer token.
+PAPERCLIP_WEBHOOK_TOKEN=
+
+# Fallback: a scoped Paperclip API key (creates the issue directly). Leave the webhook URL
+# empty to use this path.
+PAPERCLIP_API_URL=
+PAPERCLIP_COMPANY_ID=
+PAPERCLIP_API_KEY=

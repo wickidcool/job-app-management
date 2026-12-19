@@ -1,0 +1,45 @@
+{
+	// careerpin-uptime-monitor (WIC-3311) — a SEPARATE Worker from the `jobtrail` prod
+	// Worker on purpose: a prod wedge must not take the monitor down with it. Deploy from
+	// THIS directory (`cd monitors/careerpin-uptime && wrangler deploy`), never from root.
+	"name": "careerpin-uptime-monitor",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-05-05",
+	"compatibility_flags": ["nodejs_compat"],
+
+	// 1-minute cron. Each fire = one bounded /api/health sample. CRITICAL is declared only
+	// after FAILURE_THRESHOLD consecutive failing fires (~3 min), so a self-healing 503
+	// that recovers the next minute never reaches the alert path.
+	"triggers": {
+		"crons": ["* * * * *"]
+	},
+
+	// Incident state (consecutiveFailures + incidentOpen). The `id` below is a PLACEHOLDER
+	// — create the namespace once with:
+	//     wrangler kv namespace create MONITOR_STATE
+	// then paste the returned id here. CI typecheck/tests never touch real KV (mocked).
+	"kv_namespaces": [
+		{
+			"binding": "MONITOR_STATE",
+			"id": "REPLACE_WITH_KV_NAMESPACE_ID"
+		}
+	],
+
+	// Non-secret config. Secrets (RESEND_API_KEY, ALERT_EMAIL_FROM, ALERT_EMAIL_TO, and the
+	// Paperclip card mechanism) are set with `wrangler secret put` and NEVER committed.
+	"vars": {
+		"HEALTH_URL": "https://app.careerpin.app/api/health",
+		"FAILURE_THRESHOLD": "4",
+		"PROBE_TIMEOUT_MS": "10000",
+		"ENV_LABEL": "careerpin prod",
+		"CRITICAL_MENTION_AGENT_ID": "391fb7d1-0a9f-4d3a-ae11-d81e7d15215d",
+		"CRITICAL_ASSIGNEE_AGENT_ID": "288abc97-28c2-46af-9291-80506c2f285b",
+		// State-debug `fetch` endpoint is OFF by default so the public *.workers.dev URL does
+		// not leak incident state. Flip to "1" temporarily for post-deploy verification.
+		"DEBUG_ENDPOINT": "0"
+	},
+
+	"observability": {
+		"enabled": true
+	}
+}

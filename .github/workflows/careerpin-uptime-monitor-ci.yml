@@ -1,0 +1,42 @@
+# CI for the external careerpin uptime monitor (WIC-3311).
+# Scoped to monitors/** so it is independent of the main deploy.yml pipeline and the
+# `jobtrail` Worker — matching the runtime isolation of the monitor itself.
+#
+# NOTE: per-step `working-directory` (not a `defaults:` block) is deliberate — the
+# repo's scripts/wrangler-config-resolution-check.py models per-step cwd only and bails
+# on a `defaults.run.working-directory`. This workflow invokes no wrangler anyway.
+name: careerpin-uptime-monitor CI
+
+on:
+  pull_request:
+    paths:
+      - 'monitors/careerpin-uptime/**'
+      - '.github/workflows/careerpin-uptime-monitor-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'monitors/careerpin-uptime/**'
+      - '.github/workflows/careerpin-uptime-monitor-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: monitors/careerpin-uptime/package-lock.json
+      - name: Install
+        run: npm ci
+        working-directory: monitors/careerpin-uptime
+      - name: Typecheck
+        run: npm run typecheck
+        working-directory: monitors/careerpin-uptime
+      - name: Unit + integration tests
+        run: npm test
+        working-directory: monitors/careerpin-uptime
