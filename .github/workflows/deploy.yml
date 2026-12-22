@@ -1458,22 +1458,21 @@ jobs:
           SUPABASE_POOLER_REGION: ${{ vars.SUPABASE_POOLER_REGION }}
           SUPABASE_POOLER_PREFIX: ${{ vars.SUPABASE_POOLER_PREFIX }}
 
-      # WIC-3428: production NO LONGER connects through the top-level HYPERDRIVE
-      # binding — that binding was removed from wrangler.jsonc, so the live Worker
-      # now authenticates with the DATABASE_URL secret pushed below (db/client.ts
-      # resolves HYPERDRIVE -> DATABASE_URL -> Node and takes the DATABASE_URL path
-      # in production). This "Refresh prod Hyperdrive config" step is therefore INERT
-      # at runtime — nothing reads config e377f34016834bdab7f34ce2c629128d anymore.
-      # It is retained (continue-on-error, best-effort) ONLY so that re-adding the
-      # four-line hyperdrive block to wrangler.jsonc is a complete rollback with the
-      # config credential already kept fresh; it can be deleted once the removal has
-      # soaked. The authoritative loud failure remains the "Assert production
-      # database is live" gate below, which reports the DB fault directly.
-      #
-      # (Historical: before WIC-3428, prod DID connect through this binding, and
-      # the credential embedded in the HD config going stale on a Supabase password
-      # rotation 503'd every authenticated route — WIC-2753 — which is why this
-      # self-healing refresh existed.)
+      # WIC-2753: production connects to Postgres through the top-level HYPERDRIVE
+      # binding (wrangler.jsonc config e377f34016834bdab7f34ce2c629128d), and
+      # `db/client.ts` prefers `env.HYPERDRIVE.connectionString` over the
+      # DATABASE_URL secret pushed below. So the credential the live Worker
+      # actually authenticates with is the one EMBEDDED IN THE HYPERDRIVE CONFIG,
+      # not the DATABASE_URL secret. Nothing in this job refreshed it, so when the
+      # Supabase prod DB password rotated the Hyperdrive config kept the old
+      # password and every authenticated route 503'd with `password authentication
+      # failed for user "postgres"` — while CI migrations (which dial the pooler
+      # directly with the fresh password) stayed green and hid it. This mirrors the
+      # `deploy-preview` "Refresh preview Hyperdrive config" step so production
+      # self-heals on every deploy. continue-on-error for the same reason preview
+      # is: the "Assert production database is live" gate below is the authoritative
+      # loud failure, and it reports the DB fault directly rather than a token-scope
+      # error one step early.
       - name: Refresh prod Hyperdrive config
         id: prod_hyperdrive_refresh
         continue-on-error: true
