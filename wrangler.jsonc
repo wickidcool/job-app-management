@@ -66,6 +66,18 @@
 	// Hyperdrive remains PREVIEW-ONLY (env.preview below, config 374db58f…). The inert
 	// jobtrail-prod HD config e377f340… and the recycle handler are retained so rollback
 	// is a four-line re-add of this block; they no-op without the cron that fired them.
+	//
+	// The recycle cron is removed with an EXPLICIT empty list, not an omitted block:
+	// `wrangler deploy` leaves the currently-deployed Cron Triggers in place when
+	// `triggers`/`crons` is undefined and only REMOVES them on `crons: []`
+	// (https://developers.cloudflare.com/workers/configuration/cron-triggers/). Deleting
+	// the block alone would strand the WIC-3082 prod crons (41 * * * *, */3 * * * *), so
+	// the retained scheduled() handler would keep restarting the inert HD config and
+	// probing the pooler. The empty list is what actually makes this inert — same idiom
+	// env.preview uses below.
+	"triggers": {
+		"crons": []
+	},
 	"observability": {
 		"enabled": true
 	},
