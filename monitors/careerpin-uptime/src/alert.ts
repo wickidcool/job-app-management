@@ -59,8 +59,10 @@ function emailText(d: IncidentDetails): string {
     lines.push(
       `Last sample:       ${d.lastSampleDetail}`,
       ``,
-      `The in-Worker */3 Hyperdrive auto-repair did NOT recover this within the window.`,
-      `Manual intervention likely required (EMAXCONN pool-saturation class).`
+      `This sustained wedge did NOT self-recover within the window.`,
+      `Manual intervention likely required. Production connects directly to the Supabase`,
+      `transaction pooler (:6543) via DATABASE_URL — there is no Hyperdrive layer to restart.`,
+      `Check the Supabase pooler / Postgres connection health (WIC-3428).`
     );
     return lines.join('\n');
   }
@@ -83,7 +85,7 @@ function cardBody(d: IncidentDetails, mentionId: string): string {
   const lines = [
     `## 🔴 careerpin prod sustained wedge — automated alert from careerpin-uptime-monitor`,
     ``,
-    `${mention} — the external uptime monitor (CF Worker Cron) detected a **sustained** ${d.envLabel} \`/api/health\` wedge that the in-Worker \`*/3\` Hyperdrive auto-repair did **not** recover.`,
+    `${mention} — the external uptime monitor (CF Worker Cron) detected a **sustained** ${d.envLabel} \`/api/health\` wedge that did **not** self-recover.`,
     ``,
     `- **Target:** \`${d.healthUrl}\``,
     `- **First failing fire:** ${d.firstFailureAt ?? 'unknown'}`,
@@ -94,7 +96,7 @@ function cardBody(d: IncidentDetails, mentionId: string): string {
   lines.push(
     `- **Last sample:** \`${d.lastSampleDetail}\``,
     ``,
-    `Likely EMAXCONN pool-saturation class. Check the Hyperdrive origin pool and restart if needed. This card was filed automatically; a recovery email is sent when the endpoint returns 200 ok again.`
+    `Production connects directly to the Supabase transaction pooler (\`:6543\`) via \`DATABASE_URL\` — there is no Hyperdrive layer to restart (WIC-3428). Check Supabase pooler / Postgres connection health (e.g. \`pg_stat_activity\`, Supavisor client-connection ceiling). This card was filed automatically; a recovery email is sent when the endpoint returns 200 ok again.`
   );
   return lines.join('\n');
 }
