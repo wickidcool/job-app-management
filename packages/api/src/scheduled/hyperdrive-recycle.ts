@@ -32,10 +32,7 @@
 //
 // NON-DESTRUCTIVE: the only write it performs is POST .../restart, which never
 // changes the origin, password, connection limit, or config id. Reverting the
-// feature is setting `triggers.crons` to an EXPLICIT empty list (`[]`) in
-// wrangler.jsonc — NOT deleting the block: `wrangler deploy` leaves the deployed
-// Cron Triggers in place when `triggers`/`crons` is undefined and only removes
-// them on `crons: []` (WIC-3428).
+// feature is removing the `triggers.crons` from wrangler.jsonc.
 //
 // INSTRUMENTATION (addresses WIC-3082 ask #1 "stop guessing"): every tick emits
 // one structured JSON line via `console`, captured by Workers observability

@@ -22,11 +22,9 @@ On CRITICAL it sends **exactly one** alert — a Resend email to a real inbox **
 Paperclip `priority: critical` card (assigned to DevOps, body @-mentioning the CTO). On
 return to healthy it sends **exactly one** recovery email. No per-fire spam.
 
-Alignment: this monitor alarms on a **sustained** wedge only (≥ `FAILURE_THRESHOLD`
-consecutive failing fires), so a transient self-recovering blip never alerts. It
-classifies purely on HTTP 200 + body `status:"ok"` — `hyperdrive:false` is the normal
-production shape (WIC-3428: prod connects directly to the Supabase transaction pooler via
-`DATABASE_URL`, no Hyperdrive binding) and is **not** treated as a fault.
+Alignment: this monitor only alarms when the in-Worker `*/3` Hyperdrive auto-repair
+(WIC-3082) does **not** recover a sustained wedge (e.g. the EMAXCONN pool-saturation
+class).
 
 ### Delivery & consistency guarantees
 
