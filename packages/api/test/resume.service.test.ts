@@ -298,6 +298,45 @@ Promoted to Staff Engineer in 2021`
     expect(entries[0].bullets).toContain('Promoted to Staff Engineer in 2021');
   });
 
+  /**
+   * Known remaining gap, pinned rather than fixed.
+   *
+   * `extractText` joins same-line pdfjs text runs with a single space, so a right-aligned
+   * column layout flattens to "Company   Dates" / "Role   City, ST" with nothing marking the
+   * column boundary. Company, period and every bullet come out right; the role line carries no
+   * date, so the date-carrier lookahead cannot reach it and it lands as the first bullet.
+   *
+   * Nothing is lost — it is mis-slotted, not dropped — and the two candidate fixes were both
+   * rejected as unvalidatable here: absorbing the line as a role risks eating an unglyphed
+   * first bullet, and recovering the boundary properly means emitting a separator from the
+   * x-gap in `extractText`, which changes text extraction for every PDF and cannot be
+   * exercised without a PDF writer in the toolchain. This test states the current contract so
+   * a future fix has a target.
+   */
+  it('column layout: company, period and bullets are right; the role lands as a bullet', () => {
+    const parsed = parseResumeText(
+      `PROFESSIONAL EXPERIENCE
+Acme Corporation Jan 2020 - Present
+Senior Software Engineer New York, NY
+• Led migration of the monolith to microservices
+Globex Inc Jun 2017 - Dec 2019
+Software Engineer Boston, MA
+• Built a billing pipeline`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    // Two companies, not four — the role lines no longer become phantom employers.
+    expect(entries.map((e) => e.company)).toEqual(['Acme Corporation', 'Globex Inc']);
+    expect(entries[0].period).toBe('Jan 2020 - Present');
+    expect(entries[1].period).toBe('Jun 2017 - Dec 2019');
+    // The gap: the role is preserved, but as a bullet rather than in `role`.
+    expect(entries[0].role).toBe('');
+    expect(entries[0].bullets).toEqual([
+      'Senior Software Engineer New York, NY',
+      'Led migration of the monolith to microservices',
+    ]);
+  });
+
   it('keeps the period out of the company and role fields', () => {
     const parsed = parseResumeText(
       `EXPERIENCE\nAcme Corporation - Senior Software Engineer 2022-2024\n• Shipped the v2 API`
