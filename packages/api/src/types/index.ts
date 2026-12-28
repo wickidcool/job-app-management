@@ -262,6 +262,13 @@ export interface ParseDebugInfo {
   sectionHeadings: string[];
   experienceEntryCount: number;
   companiesAddedToCatalog: string[];
+  /**
+   * Which parse produced `experiences` in the reply. `experienceEntryCount` always counts the
+   * heuristic entries, so without this the two cannot be told apart when they disagree —
+   * which is what hid WIC-3559, where the AI parse succeeded and the reply shipped the
+   * heuristic output anyway.
+   */
+  experienceSource?: 'ai' | 'heuristic';
   aiError?: string;
   isDuplicate?: boolean;
 }

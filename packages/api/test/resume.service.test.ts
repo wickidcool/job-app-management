@@ -125,6 +125,30 @@ describe('generateStarMarkdown', () => {
     const markdown = generateStarMarkdown(parsed, 'my-resume.pdf');
     expect(markdown).toContain('my-resume.pdf');
   });
+
+  // WIC-3559 — the export recognised only `-`, `•` and `*`, so a resume using any other list
+  // glyph rendered every bullet as its own `###` job header with placeholder STAR rows under it.
+  it('renders non-ASCII list glyphs as action bullets, not as job headers', () => {
+    const parsed = {
+      rawText: '',
+      sections: [
+        {
+          heading: 'Work Experience',
+          bullets: [
+            'Acme Corp | Senior Engineer | Jan 2020 - Present',
+            '▪ Built microservices architecture',
+            '\uF0B7 Reduced latency by 40%',
+          ],
+        },
+      ],
+    };
+
+    const markdown = generateStarMarkdown(parsed, 'resume.pdf');
+    expect(markdown).toContain('### Acme Corp | Senior Engineer | Jan 2020 - Present');
+    expect(markdown).not.toContain('### ▪ Built microservices architecture');
+    expect(markdown).toContain('- Built microservices architecture');
+    expect(markdown).toContain('- Reduced latency by 40%');
+  });
 });
 
 describe('extractExperienceEntries', () => {
@@ -170,6 +194,119 @@ describe('extractExperienceEntries', () => {
     expect(entries).toHaveLength(2);
     expect(entries[0].company).toBe('Acme Corp');
     expect(entries[1].company).toBe('Beta Inc');
+  });
+});
+
+/**
+ * WIC-3559 — a PDF resume yielded nothing but company names.
+ *
+ * The parser recognised exactly one layout: company, role and dates pipe-delimited on a single
+ * line, with every bullet prefixed by `-`, `•`, `*` or `·`. Every other real-world shape
+ * degraded the same way: the role, the period and all of the bullets were dropped, and each
+ * orphaned bullet line was promoted to a company of its own. These pin the shapes that failed.
+ */
+describe('extractExperienceEntries — real-world resume layouts (WIC-3559)', () => {
+  it('folds a two-line company / role+dates header into one entry', () => {
+    const parsed = parseResumeText(
+      `PROFESSIONAL EXPERIENCE
+Acme Corporation
+Senior Software Engineer | Jan 2020 - Present
+• Led migration of the monolith to microservices
+• Mentored 5 engineers`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0].company).toBe('Acme Corporation');
+    expect(entries[0].role).toBe('Senior Software Engineer');
+    expect(entries[0].period).toBe('Jan 2020 - Present');
+    expect(entries[0].bullets).toEqual([
+      'Led migration of the monolith to microservices',
+      'Mentored 5 engineers',
+    ]);
+  });
+
+  it('does not emit a phantom company per role line across multiple jobs', () => {
+    const parsed = parseResumeText(
+      `PROFESSIONAL EXPERIENCE
+Acme Corporation
+Senior Software Engineer | Jan 2020 - Present
+• Led migration of the monolith to microservices
+Globex Inc
+Software Engineer, Jun 2017 - Dec 2019
+• Built a billing pipeline`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    expect(entries.map((e) => e.company)).toEqual(['Acme Corporation', 'Globex Inc']);
+    expect(entries[1].role).toBe('Software Engineer');
+    expect(entries[1].period).toBe('Jun 2017 - Dec 2019');
+    expect(entries[1].bullets).toEqual(['Built a billing pipeline']);
+  });
+
+  it.each([
+    ['▪ square', '▪'],
+    ['◦ hollow', '◦'],
+    ['● filled', '●'],
+    ['‣ triangular', '‣'],
+    ['→ arrow', '→'],
+    ['– en dash', '–'],
+    ['U+F0B7 Word symbol-font bullet', '\uF0B7'],
+  ])('attaches bullets introduced by %s', (_label, glyph) => {
+    const parsed = parseResumeText(
+      `EXPERIENCE
+Acme Corporation | Senior Software Engineer | Jan 2020 - Present
+${glyph} Led migration of the monolith to microservices
+${glyph} Mentored 5 engineers`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0].bullets).toEqual([
+      'Led migration of the monolith to microservices',
+      'Mentored 5 engineers',
+    ]);
+  });
+
+  it('treats unglyphed achievement lines as bullets, not as new companies', () => {
+    const parsed = parseResumeText(
+      `EXPERIENCE
+Acme Corporation | Senior Software Engineer | Jan 2020 - Present
+Led migration of the monolith to microservices
+Mentored 5 engineers on the platform team`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0].company).toBe('Acme Corporation');
+    expect(entries[0].bullets).toEqual([
+      'Led migration of the monolith to microservices',
+      'Mentored 5 engineers on the platform team',
+    ]);
+  });
+
+  it('does not open a new entry on capitalised prose that merely mentions a year', () => {
+    const parsed = parseResumeText(
+      `EXPERIENCE
+Acme Corporation | Senior Software Engineer | Jan 2020 - Present
+• Shipped the v2 API
+Promoted to Staff Engineer in 2021`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    expect(entries).toHaveLength(1);
+    expect(entries[0].bullets).toContain('Promoted to Staff Engineer in 2021');
+  });
+
+  it('keeps the period out of the company and role fields', () => {
+    const parsed = parseResumeText(
+      `EXPERIENCE\nAcme Corporation - Senior Software Engineer 2022-2024\n• Shipped the v2 API`
+    );
+    const entries = extractExperienceEntries(parsed);
+
+    expect(entries[0].company).toBe('Acme Corporation');
+    expect(entries[0].role).toBe('Senior Software Engineer');
+    expect(entries[0].period).toBe('2022-2024');
   });
 });
 
