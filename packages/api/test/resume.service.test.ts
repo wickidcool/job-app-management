@@ -6,6 +6,7 @@ import {
   generateProjectMarkdown,
   toProjectSlug,
   addCompanyToCatalog,
+  isBulletLine,
 } from '../src/services/resume.service.js';
 
 vi.mock('../src/db/client.js', () => ({
@@ -299,7 +300,7 @@ Promoted to Staff Engineer in 2021`
   });
 
   /**
-   * Known remaining gap, pinned rather than fixed.
+   * Known remaining gap, pinned rather than fixed — re-deferred under WIC-3563 (item 1).
    *
    * `extractText` joins same-line pdfjs text runs with a single space, so a right-aligned
    * column layout flattens to "Company   Dates" / "Role   City, ST" with nothing marking the
@@ -312,6 +313,14 @@ Promoted to Staff Engineer in 2021`
    * x-gap in `extractText`, which changes text extraction for every PDF and cannot be
    * exercised without a PDF writer in the toolchain. This test states the current contract so
    * a future fix has a target.
+   *
+   * WIC-3563 re-examined it alongside the four edge cases it did close and reached the same
+   * conclusion for the same reason: the fix is in `extractText`, not in the entry heuristic, so
+   * it changes text extraction for *every* PDF — and `devDependencies` still has no PDF writer
+   * to build a fixture corpus with, only `pdfjs-dist` for reading. Shipping an x-gap threshold
+   * tuned against hand-written strings rather than real PDF output would be an unvalidated guess
+   * at the one layer every other parse depends on. The prerequisite is the fixture corpus; the
+   * fix is gated on it, not on the heuristic work.
    */
   it('column layout: company, period and bullets are right; the role lands as a bullet', () => {
     const parsed = parseResumeText(
@@ -346,6 +355,300 @@ Software Engineer Boston, MA
     expect(entries[0].company).toBe('Acme Corporation');
     expect(entries[0].role).toBe('Senior Software Engineer');
     expect(entries[0].period).toBe('2022-2024');
+  });
+});
+
+/**
+ * WIC-3563 — the four heuristic edge cases WIC-3559's QA and Code Review gates found, judged
+ * non-blocking and deliberately deferred. None of them dropped data; each was a mis-slotting or a
+ * phantom row. The fifth (right-aligned column layout, item 1) stays deferred and keeps its own
+ * pinned test above — the fix is in `extractText`, not here.
+ *
+ * Each block states the decision it pins, so a later reader can tell a fixed case from one that
+ * is deliberately still this way.
+ */
+describe('heuristic parser — deferred edge cases (WIC-3563)', () => {
+  describe('item 2 — a bullet glyph glued to its text', () => {
+    it('classifies a glued glyph as a bullet', () => {
+      expect(isBulletLine('•Led team')).toBe(true);
+      expect(isBulletLine('Shipped v2')).toBe(true);
+      expect(isBulletLine('▪Mentored 5 engineers')).toBe(true);
+      // The spaced form keeps working.
+      expect(isBulletLine('• Led team')).toBe(true);
+    });
+
+    /**
+     * The glued branch requires a *letter* after the glyph, so a leading signed number stays
+     * prose. Were it `\S`, "-40% p95 latency" would be read as a bullet and the strip would eat
+     * the minus sign, turning a reduction into an increase.
+     */
+    it('does not classify a leading signed number as a bullet', () => {
+      expect(isBulletLine('-40% p95 latency')).toBe(false);
+      expect(isBulletLine('-2.5x throughput')).toBe(false);
+    });
+
+    it('does not classify a bare glyph line or a plain header as a bullet', () => {
+      expect(isBulletLine('•')).toBe(false);
+      expect(isBulletLine('Senior Software Engineer')).toBe(false);
+      expect(isBulletLine('Acme Corporation | Dev | 2020')).toBe(false);
+    });
+
+    /**
+     * The symptom that made this worth fixing. `generateStarMarkdown` reads the same bullet
+     * classification, so while the glued form failed it the line became a `###` STAR header with
+     * placeholder Situation/Task/Result rows under it — the opposite of the `startsWith('•')`
+     * behaviour it replaced.
+     */
+    it('renders a glued bullet as an action bullet, not a STAR header', () => {
+      const parsed = {
+        rawText: '',
+        sections: [
+          {
+            heading: 'Work Experience',
+            bullets: ['Acme Corp | Dev | 2020', '•Led team', 'Shipped v2'],
+          },
+        ],
+      };
+
+      const markdown = generateStarMarkdown(parsed, 'resume.pdf');
+      expect(markdown).toContain('### Acme Corp | Dev | 2020');
+      expect(markdown).not.toContain('### •Led team');
+      expect(markdown).not.toContain('### Shipped v2');
+      expect(markdown).toContain('- Led team');
+      expect(markdown).toContain('- Shipped v2');
+    });
+
+    it('attaches glued bullets to the entry above them', () => {
+      const parsed = parseResumeText(
+        `EXPERIENCE
+Acme Corporation | Senior Engineer | Jan 2020 - Present
+•Led migration of the monolith to microservices
+•Mentored 5 engineers`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].bullets).toEqual([
+        'Led migration of the monolith to microservices',
+        'Mentored 5 engineers',
+      ]);
+    });
+
+    /**
+     * The one behaviour change outside the export: a glued bullet standing before any employer
+     * used to be promoted to a company of its own. It is now treated exactly as the spaced form
+     * already was — a bullet with no entry to attach to. Asserted as a *pair* so the two forms
+     * cannot drift apart again.
+     */
+    it('treats a glued leading orphan bullet exactly as a spaced one', () => {
+      const body = `Acme Corporation | Senior Engineer | Jan 2020 - Present`;
+      const glued = extractExperienceEntries(parseResumeText(`EXPERIENCE\n•Led team\n${body}`));
+      const spaced = extractExperienceEntries(parseResumeText(`EXPERIENCE\n• Led team\n${body}`));
+
+      expect(glued).toEqual(spaced);
+      expect(glued.map((e) => e.company)).toEqual(['Acme Corporation']);
+    });
+  });
+
+  describe('item 4 — a four-line header block', () => {
+    it('folds company / location / role / dates into one entry', () => {
+      const parsed = parseResumeText(
+        `PROFESSIONAL EXPERIENCE
+Acme Corporation
+New York, NY
+Senior Software Engineer
+Jan 2020 - Present
+• Led migration of the monolith to microservices`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      // Was two entries: a dateless "Acme Corporation", then a phantom "New York, NY" carrying
+      // the role, the period and every bullet.
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].role).toBe('Senior Software Engineer');
+      expect(entries[0].period).toBe('Jan 2020 - Present');
+      expect(entries[0].bullets).toEqual(['Led migration of the monolith to microservices']);
+    });
+
+    it('folds a four-line header whose extra line is not a location', () => {
+      const parsed = parseResumeText(
+        `PROFESSIONAL EXPERIENCE
+Acme Corporation
+Senior Software Engineer
+Platform Engineering Team
+Jan 2020 - Present
+• Led migration of the monolith to microservices`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].role).toBe('Senior Software Engineer');
+      expect(entries[0].period).toBe('Jan 2020 - Present');
+    });
+
+    it('still folds the three-line shape the fourth line did not disturb', () => {
+      const parsed = parseResumeText(
+        `PROFESSIONAL EXPERIENCE
+Acme Corporation
+Senior Software Engineer
+Jan 2020 - Present
+• Led migration of the monolith to microservices`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].role).toBe('Senior Software Engineer');
+      expect(entries[0].period).toBe('Jan 2020 - Present');
+    });
+
+    it('folds a four-line header whose location is a bare "Remote"', () => {
+      const parsed = parseResumeText(
+        `PROFESSIONAL EXPERIENCE
+Acme Corporation
+Remote
+Senior Software Engineer
+Jan 2020 - Present`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].role).toBe('Senior Software Engineer');
+    });
+
+    /**
+     * The location filter must not eat a company name. A corporate suffix is three or more
+     * characters, so it never reads as a state code; the uppercase requirement is most of what
+     * separates `, NY` from the second half of a name.
+     */
+    it.each([
+      ['a comma-suffixed company', 'Acme, Inc | Senior Engineer | 2020', 'Acme, Inc'],
+      ['a two-name firm', 'Smith, Johnson & Co | Analyst | 2020', 'Smith, Johnson & Co'],
+      ['a lower-case two-letter tail', 'Vega, io | Engineer | 2020', 'Vega, io'],
+    ])('keeps %s as the company', (_label, header, company) => {
+      const entries = extractExperienceEntries(parseResumeText(`EXPERIENCE\n${header}`));
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe(company);
+    });
+
+    /**
+     * The reason the fourth line is gated on carrying *nothing but* a date. A bare dateline cannot
+     * be an employer, so reaching for it is safe; `Software Engineer | 2020 - 2022` might be one,
+     * so reaching for it would mash two employers into a single entry — strictly worse than the
+     * mis-slotting the wider lookahead set out to fix.
+     */
+    it('does not reach a fourth line that carries more than a date', () => {
+      const parsed = parseResumeText(
+        `EXPERIENCE
+Acme Corporation
+Senior Software Engineer
+Globex Inc
+Software Engineer | 2020 - 2022`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      // Still mis-read — two dateless employers are genuinely ambiguous — but "Globex Inc" is not
+      // swallowed into an "Acme Corporation" entry, which is what an ungated fourth line would do.
+      expect(entries.length).toBeGreaterThan(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries.map((e) => e.company)).not.toContain('New York, NY');
+    });
+  });
+
+  describe('item 5 — a bare date line must not become a company', () => {
+    it.each([
+      ['a bare year', '2021'],
+      ['a bare date range', 'Jan 2020 - Present'],
+      ['an en-dashed range', '2018 – 2021'],
+    ])('gives %s stranded under the bullets to the entry above it', (_label, dateline) => {
+      const parsed = parseResumeText(
+        `EXPERIENCE
+Acme Corporation | Senior Engineer
+• Shipped the v2 API
+${dateline}`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].role).toBe('Senior Engineer');
+      expect(entries[0].period).toBe(dateline);
+      expect(entries[0].bullets).toEqual(['Shipped the v2 API']);
+    });
+
+    it('keeps a second dateline as a bullet rather than overwriting the period', () => {
+      const parsed = parseResumeText(
+        `EXPERIENCE
+Acme Corporation | Senior Engineer | 2020 - 2022
+• Shipped the v2 API
+2019`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].period).toBe('2020 - 2022');
+      // Nothing is dropped — the stray line is still in the output, just not as an employer.
+      expect(entries[0].bullets).toEqual(['Shipped the v2 API', '2019']);
+    });
+
+    it('emits no entry named after a dateline that opens the section', () => {
+      const parsed = parseResumeText(
+        `EXPERIENCE
+2021
+Acme Corporation | Senior Engineer`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      // Was: company "2021", with the real employer demoted to one of its bullets.
+      expect(entries.map((e) => e.company)).toEqual(['Acme Corporation']);
+    });
+
+    it('never files a date as a company across any of the WIC-3559 layouts', () => {
+      const parsed = parseResumeText(
+        `PROFESSIONAL EXPERIENCE
+Acme Corporation
+Senior Software Engineer | Jan 2020 - Present
+• Led the migration
+2019
+Globex Inc | Engineer | Jun 2017 - Dec 2019
+• Built a billing pipeline`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      for (const entry of entries) {
+        expect(entry.company).not.toMatch(/^\s*(?:19|20)\d{2}/);
+        expect(entry.company.length).toBeGreaterThan(0);
+      }
+      expect(entries.map((e) => e.company)).toEqual(['Acme Corporation', 'Globex Inc']);
+    });
+
+    /**
+     * Documented as intended, not fixed.
+     *
+     * Two adjacent employers with no date on either carry no signal that separates "second
+     * employer" from "unglyphed achievement line" — the shapes are identical. WIC-3559 chose to
+     * read an unglyphed line as content precisely because the alternative was the bug it was
+     * fixing: every orphan line promoted to a company of its own. Reversing that here would trade
+     * a rare mis-slotting for a common phantom, so the trade-off stands. Pinned so that a future
+     * change to it is a deliberate one.
+     */
+    it('reads the second of two dateless employers as a bullet (intended trade-off)', () => {
+      const parsed = parseResumeText(
+        `EXPERIENCE
+Acme Corporation
+Globex Inc`
+      );
+      const entries = extractExperienceEntries(parsed);
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].bullets).toEqual(['Globex Inc']);
+    });
   });
 });
 
