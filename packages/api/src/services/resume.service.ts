@@ -55,6 +55,7 @@ import {
   parseResumeWithAI,
   generateAIProjectMarkdown,
   isAIParserAvailable,
+  type AIParseResult,
 } from './ai-parser.service.js';
 import { getOrCreateProjectBySlug, projectFileKey, localProjectsDir } from './project.service.js';
 import { track } from './analytics.service.js';
@@ -242,9 +243,10 @@ export function generateStarMarkdown(parsed: ParsedResume, fileName: string): st
       let i = 0;
       while (i < section.bullets.length) {
         const bullet = section.bullets[i];
-        // Heuristic: lines that look like a job title/company entry (no leading dash/bullet)
-        const isEntry =
-          !bullet.startsWith('-') && !bullet.startsWith('•') && !bullet.startsWith('*');
+        // Heuristic: lines that look like a job title/company entry (no leading bullet glyph).
+        // Uses the shared glyph set so the export agrees with extractExperienceEntries about
+        // what a bullet is — the two used to disagree on everything but `-`, `•` and `*`.
+        const isEntry = !isBulletLine(bullet);
         if (isEntry) {
           lines.push(`### ${bullet}`);
           lines.push('');
@@ -256,14 +258,8 @@ export function generateStarMarkdown(parsed: ParsedResume, fileName: string): st
           // Collect sub-bullets as action items
           const actionBullets: string[] = [];
           i++;
-          while (
-            i < section.bullets.length &&
-            (section.bullets[i].startsWith('-') ||
-              section.bullets[i].startsWith('•') ||
-              section.bullets[i].startsWith('*') ||
-              section.bullets[i].startsWith('·'))
-          ) {
-            actionBullets.push(section.bullets[i].replace(/^[-•*·]\s*/, ''));
+          while (i < section.bullets.length && isBulletLine(section.bullets[i])) {
+            actionBullets.push(stripBulletGlyph(section.bullets[i]));
             i++;
           }
 
@@ -280,13 +276,13 @@ export function generateStarMarkdown(parsed: ParsedResume, fileName: string): st
           lines.push('**Result:** _[Quantify the outcome: metrics, impact, improvements]_');
           lines.push('');
         } else {
-          lines.push(`- ${bullet.replace(/^[-•*·]\s*/, '')}`);
+          lines.push(`- ${stripBulletGlyph(bullet)}`);
           i++;
         }
       }
     } else {
       for (const bullet of section.bullets) {
-        lines.push(`- ${bullet.replace(/^[-•*·]\s*/, '')}`);
+        lines.push(`- ${stripBulletGlyph(bullet)}`);
       }
       lines.push('');
     }
@@ -302,33 +298,214 @@ export interface ExperienceEntry {
   bullets: string[];
 }
 
+/**
+ * Bullet glyphs seen in real PDF/DOCX resumes (WIC-3559).
+ *
+ * The original check was `startsWith('-' | '•' | '*' | '·')`. Word's default list glyphs come
+ * through pdfjs as Symbol-font private-use code points (U+F0B7, U+F0A7, U+F076) and template
+ * resumes routinely use `▪ ▫ ◦ ● ○ ‣ ⁃ ▸ ➢ →`. Any glyph outside the old four made every bullet
+ * line fail the bullet test, which `extractExperienceEntries` read as "this is a new job header" —
+ * so the bullets were lost and each one became a bogus company. Keep this set and the strip
+ * pattern in sync; they are the same classification used by `generateStarMarkdown`.
+ */
+const BULLET_GLYPHS =
+  '\\-\\u2013\\u2014\\u2022\\u00B7\\u2219\\u25AA\\u25AB\\u25CF\\u25CB\\u25E6\\u2023\\u2043' +
+  '\\*\\u25B8\\u25B9\\u25BA\\u25BB\\u27A2\\u27A3\\u27A4\\u2192\\u00BB' +
+  '\\uF0B7\\uF0A7\\uF076\\uF0D8\\uF0FC';
+const BULLET_LINE_RE = new RegExp(`^[${BULLET_GLYPHS}]+[\\s\\u00A0]+\\S`);
+const BULLET_STRIP_RE = new RegExp(`^[${BULLET_GLYPHS}\\s\\u00A0]+`);
+
+export function isBulletLine(line: string): boolean {
+  return BULLET_LINE_RE.test(line.trim());
+}
+
+export function stripBulletGlyph(line: string): string {
+  return line.trim().replace(BULLET_STRIP_RE, '').trim();
+}
+
+// Date vocabulary used to recognise the "when" half of a job header.
+const MONTH = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?\\s*'?\\d{2,4}";
+const YEAR = '(?:19|20)\\d{2}';
+const NUMERIC_DATE = `\\d{1,2}[/.-]${YEAR}`;
+const DATE_POINT = `(?:${MONTH}|${NUMERIC_DATE}|${YEAR})`;
+const RANGE_SEP = '\\s*(?:-|–|—|to|through|until)\\s*';
+const OPEN_ENDED = '(?:present|current|now|ongoing|today)';
+const DATE_RANGE_RE = new RegExp(`${DATE_POINT}${RANGE_SEP}(?:${DATE_POINT}|${OPEN_ENDED})`, 'i');
+const SINGLE_DATE_RE = new RegExp(`(?:${MONTH}|${NUMERIC_DATE}|${YEAR})`, 'i');
+
+function hasDatePattern(line: string): boolean {
+  return DATE_RANGE_RE.test(line) || SINGLE_DATE_RE.test(line);
+}
+
+// Lowercase words that carry no capitalisation signal, so they are excluded from the
+// title-case ratio rather than counted against it ("Bank of America" stays a header).
+const FUNCTION_WORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'of',
+  'and',
+  'for',
+  'at',
+  'in',
+  'on',
+  'to',
+  'by',
+  'with',
+  'from',
+  'via',
+  'de',
+  'del',
+  'la',
+  'le',
+]);
+
+/**
+ * Does this line read like a company/role header rather than resume prose?
+ *
+ * Two signals, both cheap and both needed. Title case: headers are overwhelmingly
+ * capitalised ("Acme Corporation", "Senior Software Engineer"), achievement prose is not
+ * ("Led migration of the monolith"). Shape: a header is short, has no sentence-ending
+ * punctuation, and normally carries a separator or a date.
+ */
+function isHeaderishLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || trimmed.length > 120) return false;
+  if (isBulletLine(trimmed)) return false;
+  if (/[.!?;:]$/.test(trimmed)) return false;
+
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length > 12) return false;
+
+  const alpha = words
+    .map((w) => w.replace(/[^A-Za-z]/g, ''))
+    .filter((w) => w.length > 0 && !FUNCTION_WORDS.has(w.toLowerCase()));
+  if (alpha.length === 0) return true; // a bare date line ("Jan 2020 – Present")
+
+  const capitalised = alpha.filter((w) => /^[A-Z]/.test(w));
+  return capitalised.length / alpha.length >= 0.6;
+}
+
+/**
+ * A header must also look structurally like one: very short, or carrying a separator
+ * between company/role/dates, or carrying an explicit date range. Without this gate a
+ * capitalised prose line such as "Promoted to Senior Engineer in 2021" would open a new entry.
+ */
+function looksLikeEntryHeader(line: string): boolean {
+  if (!isHeaderishLine(line)) return false;
+  const words = line.trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 4) return true;
+  if (/[|•·–—\t,]|\s-\s|\sat\s|@/i.test(line)) return true;
+  return DATE_RANGE_RE.test(line);
+}
+
+const SEGMENT_SEP = /\s*[|•·\t]\s*|\s+[-–—]\s+/;
+const EDGE_PUNCT = /^[\s,|•·\-–—]+|[\s,|•·\-–—]+$/g;
+
+function splitSegments(line: string): string[] {
+  return line
+    .split(SEGMENT_SEP)
+    .map((s) => s.replace(EDGE_PUNCT, '').trim())
+    .filter((s) => s.length > 0);
+}
+
+/**
+ * Fold 1–3 consecutive header lines into one entry. The period is lifted out first — it is
+ * the only field with an unambiguous pattern — and the remaining text is then split on
+ * separators, so `company` is never polluted by the role or the dates.
+ */
+function buildExperienceEntry(block: string[]): ExperienceEntry {
+  let period = '';
+  const remainder: string[] = [];
+
+  for (const line of block) {
+    if (period) {
+      remainder.push(line);
+      continue;
+    }
+    const match = line.match(DATE_RANGE_RE) ?? line.match(SINGLE_DATE_RE);
+    if (match) {
+      period = match[0].trim();
+      remainder.push(line.replace(match[0], ' '));
+    } else {
+      remainder.push(line);
+    }
+  }
+
+  const segments = remainder.flatMap(splitSegments);
+  return {
+    company: segments[0] ?? block[0].trim(),
+    role: segments[1] ?? '',
+    period,
+    bullets: [],
+  };
+}
+
+/**
+ * The header block starting at `lines[i]`, or null if no header starts there.
+ *
+ * A header is only accepted once a date has been found, either on the line itself or on one of
+ * the next two header-shaped lines. That lookahead is what makes the two-line layout work —
+ *
+ *     Acme Corporation
+ *     Senior Software Engineer | Jan 2020 – Present
+ *
+ * which is the single most common shape in real resumes and which the previous parser read as
+ * two separate companies, discarding the role, the dates and every bullet underneath (WIC-3559).
+ */
+function headerBlockAt(lines: string[], i: number): string[] | null {
+  if (!looksLikeEntryHeader(lines[i])) return null;
+  if (hasDatePattern(lines[i])) return [lines[i]];
+
+  const block = [lines[i]];
+  for (let k = i + 1; k < Math.min(i + 3, lines.length); k++) {
+    const next = lines[k];
+    if (isBulletLine(next) || !looksLikeEntryHeader(next)) break;
+    block.push(next);
+    if (hasDatePattern(next)) return block;
+  }
+  return null;
+}
+
 export function extractExperienceEntries(parsed: ParsedResume): ExperienceEntry[] {
   const entries: ExperienceEntry[] = [];
 
   for (const section of parsed.sections) {
     if (!/experience|employment|work/i.test(section.heading)) continue;
 
+    const lines = section.bullets;
     let currentEntry: ExperienceEntry | null = null;
+    let i = 0;
 
-    for (const bullet of section.bullets) {
-      const isEntry =
-        !bullet.startsWith('-') &&
-        !bullet.startsWith('•') &&
-        !bullet.startsWith('*') &&
-        !bullet.startsWith('·');
+    while (i < lines.length) {
+      const line = lines[i];
 
-      if (isEntry) {
-        if (currentEntry) entries.push(currentEntry);
-        const parts = bullet.split(/\s*[|–—]\s*/);
-        currentEntry = {
-          company: parts[0]?.trim() || bullet,
-          role: parts[1]?.trim() || '',
-          period: parts[2]?.trim() || '',
-          bullets: [],
-        };
-      } else if (currentEntry) {
-        currentEntry.bullets.push(bullet.replace(/^[-•*·]\s*/, ''));
+      if (isBulletLine(line)) {
+        if (currentEntry) currentEntry.bullets.push(stripBulletGlyph(line));
+        i++;
+        continue;
       }
+
+      const block = headerBlockAt(lines, i);
+      if (block) {
+        if (currentEntry) entries.push(currentEntry);
+        currentEntry = buildExperienceEntry(block);
+        i += block.length;
+        continue;
+      }
+
+      if (!currentEntry) {
+        // First line of the section with no date anywhere near it: still a header, since a
+        // section cannot open with an achievement. Preserves the bare "Acme Corp" shape.
+        currentEntry = buildExperienceEntry([line]);
+        i++;
+        continue;
+      }
+
+      // Unglyphed achievement line, or the wrapped tail of the previous bullet. Either way it
+      // is content — attaching it here is what stops it becoming a phantom company.
+      currentEntry.bullets.push(stripBulletGlyph(line));
+      i++;
     }
 
     if (currentEntry) entries.push(currentEntry);
@@ -661,6 +838,11 @@ export async function uploadResume(
     const aiAvailable = isAIParserAvailable();
     const companiesAddedToCatalog: string[] = [];
     let aiError: string | undefined;
+    // Hoisted out of the AI branch so the response can return what the AI actually
+    // extracted. It used to be branch-local, so a successful AI parse was written to the
+    // project files and then thrown away for the reply — the client got the heuristic
+    // output regardless (WIC-3559).
+    let aiResult: AIParseResult | null = null;
 
     const sectionHeadings = parsed.sections.map((s) => s.heading);
     const rawLineCount = rawText.split('\n').filter((l) => l.trim().length > 0).length;
@@ -669,7 +851,6 @@ export async function uploadResume(
     );
 
     if (aiAvailable) {
-      let aiResult = null;
       try {
         aiResult = await parseResumeWithAI(rawText);
         console.log(`[resume] AI result: projects=${aiResult?.projects.length ?? 0}`);
@@ -795,6 +976,24 @@ export async function uploadResume(
       }
     }
 
+    // Report the richer of the two parses. When the AI path ran, its projects carry the role,
+    // period and per-bullet STAR detail that the heuristic can only approximate, and they are
+    // the same records written to the project files — so the reply now agrees with what was
+    // actually filed instead of contradicting it.
+    const aiExperiences =
+      usedAI && aiResult
+        ? aiResult.projects.map((p) => ({
+            company: p.company,
+            role: p.role ?? '',
+            period: p.period ?? '',
+            bullets: (p.accomplishments ?? [])
+              .map((a) => (a.title || a.action || '').trim())
+              .filter((b) => b.length > 0),
+          }))
+        : null;
+
+    const aiSkills = usedAI && aiResult ? (aiResult.skills ?? []).filter((s) => s.trim()) : [];
+
     const parseDebug: ParseDebugInfo = {
       aiAvailable,
       usedAI,
@@ -802,20 +1001,23 @@ export async function uploadResume(
       sectionHeadings,
       experienceEntryCount: experienceEntries.length,
       companiesAddedToCatalog,
+      experienceSource: aiExperiences ? 'ai' : 'heuristic',
       ...(aiError ? { aiError } : {}),
     };
 
     return {
       resume: toDTO(resume),
       export: exportToDTO(resumeExport),
-      experiences: experienceEntries.map((e) => ({
-        company: e.company,
-        role: e.role,
-        period: e.period,
-        bullets: e.bullets,
-      })),
+      experiences:
+        aiExperiences ??
+        experienceEntries.map((e) => ({
+          company: e.company,
+          role: e.role,
+          period: e.period,
+          bullets: e.bullets,
+        })),
       education,
-      skills,
+      skills: aiSkills.length > 0 ? aiSkills : skills,
       parseDebug,
     };
   } catch (err) {
