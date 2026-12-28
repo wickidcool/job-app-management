@@ -427,19 +427,54 @@ function splitSegments(line: string): string[] {
  *
  * Only needed because a four-line header block (WIC-3563 item 4) routinely puts the location on
  * line 2, where it would otherwise win the `role` slot. Deliberately narrow: an explicit remote
- * marker, or `<place>, <two-letter code>`. A trailing `Inc` / `LLC` / `Ltd` is three or more
- * characters and so is never mistaken for a state code, which keeps "Smith, Johnson & Co" and
- * "Acme, Inc" out.
+ * marker, or `<place>, <region code>` where the code is a real US state / territory or Canadian
+ * province.
+ *
+ * **The code must be on the list.** Accepting any two uppercase letters read a company's legal
+ * suffix as a state — `Globex, SA`, and likewise `SL`, `SE`, `BV`, `AG`, `OY` — so the company was
+ * dropped and its role promoted into the `company` slot, which then filed a *role* as a phantom
+ * company in the catalog. That is the exact bug class WIC-3559 and item 5 set out to kill, so the
+ * wide pattern was a regression, not a trade-off (found in QA review of WIC-3563, fixed under
+ * WIC-3564). `[A-Z]{2}` admits 676 codes; the list admits 69.
+ *
+ * Three codes are genuinely both — `AB` (Alberta / Swedish *aktiebolag*), `NV` (Nevada / Dutch
+ * *naamloze vennootschap*) and `AS` (American Samoa / Norwegian *aksjeselskap*) — and no amount of
+ * pattern work separates "Calgary, AB" from "Volvo, AB" on the string alone. They stay on the list
+ * and `buildExperienceEntry` protects the company slot by *position* instead: the first segment is
+ * never dropped, so the location reading can only ever cost a `role`, never an employer's name.
+ *
+ * The place half is `\p{L}` rather than `[A-Za-z]` so that "Montréal, QC" is filtered like
+ * "Toronto, ON"; under the ASCII class an accent silently exempted the line.
  *
  * The two are separate patterns because only the first wants case-insensitivity. Folding them into
- * one `/…/i` would also let the state code match in lower case, and the uppercase requirement is
+ * one `/…/i` would also let the region code match in lower case, and the uppercase requirement is
  * most of what makes `, NY` a state code rather than the second half of a name.
  */
 const REMOTE_SEGMENT_RE = /^(?:remote|hybrid|on-?site)$/i;
-const CITY_STATE_SEGMENT_RE = /^[A-Za-z][A-Za-z.'’ -]*,\s*[A-Z]{2}$/;
+const CITY_REGION_SEGMENT_RE = /^(\p{L}[\p{L}.'’ -]*),\s*([A-Z]{2})$/u;
+
+/**
+ * The 50 US states (rows 1–5), the federal district and the US territories (row 6), then the
+ * Canadian provinces and territories (row 7).
+ *
+ * Written as whitespace-separated text rather than an array of string literals purely for legibility:
+ * Prettier puts 69 short string literals on 69 separate lines, which buries the one property that
+ * matters here — that this is a closed list and you can see all of it at once.
+ */
+const REGION_CODES = new Set(
+  `AL AK AZ AR CA CO CT DE FL GA
+   HI ID IL IN IA KS KY LA ME MD
+   MA MI MN MS MO MT NE NV NH NJ
+   NM NY NC ND OH OK OR PA RI SC
+   SD TN TX UT VT VA WA WV WI WY
+   DC PR VI GU AS MP
+   AB BC MB NB NL NS NT NU ON PE QC SK YT`.split(/\s+/)
+);
 
 function isLocationSegment(segment: string): boolean {
-  return REMOTE_SEGMENT_RE.test(segment) || CITY_STATE_SEGMENT_RE.test(segment);
+  if (REMOTE_SEGMENT_RE.test(segment)) return true;
+  const match = segment.match(CITY_REGION_SEGMENT_RE);
+  return match !== null && REGION_CODES.has(match[2]);
 }
 
 /**
@@ -483,10 +518,14 @@ function buildExperienceEntry(block: string[]): ExperienceEntry {
   }
 
   const segments = remainder.flatMap(splitSegments);
-  // Drop locations so they cannot take the role slot — but never drop the last segment, since a
-  // header whose only content reads as a place still has to name something.
-  const named = segments.filter((s) => !isLocationSegment(s));
-  const fields = named.length > 0 ? named : segments;
+  // Drop locations so they cannot take the role slot — but never the *first* segment, which is the
+  // company. A code like `AB` or `NV` is both a province and a legal suffix, so for a leading
+  // segment the employer reading always wins: dropping it would promote the role into `company` and
+  // file a role as a phantom company (WIC-3564). Dropping a later one costs at most a `role`, and
+  // `ExperienceEntry` has no location field to put it in anyway. Keeping segment 0 unconditionally
+  // also subsumes the old "never drop the last segment" fallback — a header whose only content
+  // reads as a place still names something, because that place *is* segment 0.
+  const fields = segments.filter((s, i) => i === 0 || !isLocationSegment(s));
 
   return {
     company: fields[0] ?? '',

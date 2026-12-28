@@ -537,6 +537,91 @@ Jan 2020 - Present`
     });
 
     /**
+     * WIC-3564. The first cut of the filter accepted any two uppercase letters as a state code,
+     * which is also the shape of a non-US legal suffix. `Globex, SA` was therefore dropped as a
+     * location and "Senior Engineer" promoted into the `company` slot — a *role* filed as a
+     * phantom company, the bug class WIC-3559 and item 5 exist to prevent.
+     */
+    it.each([['SA'], ['SL'], ['SE'], ['BV'], ['AG'], ['OY'], ['GP'], ['KK']])(
+      'keeps a company whose legal suffix is "%s"',
+      (suffix) => {
+        const entries = extractExperienceEntries(
+          parseResumeText(`EXPERIENCE\nGlobex, ${suffix}\nSenior Engineer | Jan 2020 - Present`)
+        );
+
+        expect(entries).toHaveLength(1);
+        expect(entries[0].company).toBe(`Globex, ${suffix}`);
+        expect(entries[0].role).toBe('Senior Engineer');
+      }
+    );
+
+    /**
+     * `AB`/`NV`/`AS` are a province *and* a legal suffix (aktiebolag, naamloze vennootschap,
+     * aksjeselskap), so the string alone cannot decide. The company slot is protected by position
+     * instead — segment 0 is never dropped — so the collision costs at most a `role`.
+     */
+    it.each([['AB'], ['NV'], ['AS']])(
+      'keeps a leading "%s" segment as the company despite the region-code collision',
+      (suffix) => {
+        const entries = extractExperienceEntries(
+          parseResumeText(`EXPERIENCE\nGlobex, ${suffix}\nSenior Engineer | Jan 2020 - Present`)
+        );
+
+        expect(entries).toHaveLength(1);
+        expect(entries[0].company).toBe(`Globex, ${suffix}`);
+        expect(entries[0].role).toBe('Senior Engineer');
+      }
+    );
+
+    it.each([
+      ['a US state', 'New York, NY'],
+      ['the federal district', 'Washington, DC'],
+      ['a Canadian province', 'Toronto, ON'],
+      ['an accented place name', 'Montréal, QC'],
+    ])('still drops %s from the role slot', (_label, location) => {
+      const entries = extractExperienceEntries(
+        parseResumeText(
+          `EXPERIENCE\nAcme Corporation\n${location}\nSenior Software Engineer\nJan 2020 - Present`
+        )
+      );
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].company).toBe('Acme Corporation');
+      expect(entries[0].role).toBe('Senior Software Engineer');
+    });
+
+    /**
+     * An independent statement of the same closed list, so a typo in the source grid — which would
+     * silently stop filtering one state's locations — fails here rather than in a user's resume.
+     */
+    it('recognises every US state, territory and Canadian province code', () => {
+      const codes = `AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD
+         MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC
+         SD TN TX UT VT VA WA WV WI WY DC PR VI GU AS MP
+         AB BC MB NB NL NS NT NU ON PE QC SK YT`.split(/\s+/);
+
+      const unfiltered = codes.filter((code) => {
+        const entries = extractExperienceEntries(
+          parseResumeText(
+            `EXPERIENCE\nAcme Corporation\nSpringfield, ${code}\nSenior Engineer\nJan 2020 - Present`
+          )
+        );
+        return entries[0]?.role !== 'Senior Engineer';
+      });
+
+      expect(unfiltered).toEqual([]);
+    });
+
+    it('keeps a location-shaped company name whose code is not a real region', () => {
+      const entries = extractExperienceEntries(
+        parseResumeText('EXPERIENCE\nAcme Corporation\nVega, XQ\nEngineer\nJan 2020 - Present')
+      );
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0].role).toBe('Vega, XQ');
+    });
+
+    /**
      * The reason the fourth line is gated on carrying *nothing but* a date. A bare dateline cannot
      * be an employer, so reaching for it is safe; `Software Engineer | 2020 - 2022` might be one,
      * so reaching for it would mash two employers into a single entry — strictly worse than the
