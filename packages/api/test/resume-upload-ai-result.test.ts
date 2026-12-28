@@ -143,6 +143,7 @@ describe('WIC-3559 — the upload reply reports the parse that actually ran', ()
 
     expect(result.parseDebug.usedAI).toBe(true);
     expect(result.parseDebug.experienceSource).toBe('ai');
+    expect(result.parseDebug.skillsSource).toBe('ai');
     expect(result.experiences).toHaveLength(1);
     // The AI's role string, not the heuristic's "Senior Software Engineer".
     expect(result.experiences[0].role).toBe('Principal Platform Engineer');
@@ -159,6 +160,7 @@ describe('WIC-3559 — the upload reply reports the parse that actually ran', ()
 
     expect(result.parseDebug.usedAI).toBe(false);
     expect(result.parseDebug.experienceSource).toBe('heuristic');
+    expect(result.parseDebug.skillsSource).toBe('heuristic');
     expect(result.parseDebug.aiError).toContain('429');
     // Still the full heuristic entry, not a bare company name (the WIC-3559 symptom).
     expect(result.experiences).toHaveLength(1);
@@ -179,5 +181,38 @@ describe('WIC-3559 — the upload reply reports the parse that actually ran', ()
     expect(result.parseDebug.usedAI).toBe(false);
     expect(result.parseDebug.experienceSource).toBe('heuristic');
     expect(result.experiences[0].role).toBe('Senior Software Engineer');
+  });
+
+  /**
+   * WIC-3563 item 3 — `experienceSource` cannot speak for the skills.
+   *
+   * `experiences` is all-or-nothing: either the AI parse supplied every entry or the heuristic
+   * did. `skills` is not. It falls back on its own whenever the AI returned none, so this reply
+   * is genuinely mixed — AI experiences beside heuristic skills — and the single field could not
+   * say so. `skillsSource` is a second field rather than a rename because `experienceSource` was
+   * never lying about what it names; it simply did not name this.
+   */
+  it('reports skills provenance separately when the AI parse returns no skills', async () => {
+    vi.mocked(parseResumeWithAI).mockResolvedValue({ ...AI_RESULT, skills: [] });
+
+    const result = await uploadResume(await buildDocx(), 'cv.docx', DOCX_MIME, 'user-1', 'sess-4');
+
+    expect(result.parseDebug.usedAI).toBe(true);
+    expect(result.parseDebug.experienceSource).toBe('ai');
+    expect(result.parseDebug.skillsSource).toBe('heuristic');
+    // The AI's experiences...
+    expect(result.experiences[0].role).toBe('Principal Platform Engineer');
+    // ...next to the resume's own Skills section, which is what `skillsSource` now discloses.
+    expect(result.skills).toEqual(['Typing']);
+  });
+
+  it('reports heuristic skills provenance when the AI returns only whitespace skills', async () => {
+    vi.mocked(parseResumeWithAI).mockResolvedValue({ ...AI_RESULT, skills: ['  ', ''] });
+
+    const result = await uploadResume(await buildDocx(), 'cv.docx', DOCX_MIME, 'user-1', 'sess-5');
+
+    expect(result.parseDebug.experienceSource).toBe('ai');
+    expect(result.parseDebug.skillsSource).toBe('heuristic');
+    expect(result.skills).toEqual(['Typing']);
   });
 });

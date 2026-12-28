@@ -312,7 +312,20 @@ const BULLET_GLYPHS =
   '\\-\\u2013\\u2014\\u2022\\u00B7\\u2219\\u25AA\\u25AB\\u25CF\\u25CB\\u25E6\\u2023\\u2043' +
   '\\*\\u25B8\\u25B9\\u25BA\\u25BB\\u27A2\\u27A3\\u27A4\\u2192\\u00BB' +
   '\\uF0B7\\uF0A7\\uF076\\uF0D8\\uF0FC';
-const BULLET_LINE_RE = new RegExp(`^[${BULLET_GLYPHS}]+[\\s\\u00A0]+\\S`);
+/**
+ * A bullet is a glyph run followed by either whitespace, or — the glued form, WIC-3563 item 2 —
+ * a letter directly.
+ *
+ * The whitespace was originally mandatory, so `•Led team` failed the test. In
+ * `extractExperienceEntries` that was harmless (the fallthrough still attaches the line as a
+ * bullet), but in `generateStarMarkdown` it flipped the line into a `###` STAR header — the
+ * opposite of the `startsWith('•')` behaviour it replaced.
+ *
+ * The glued branch requires a *letter*, not any non-space, so a leading signed number keeps its
+ * sign: `-40% p95 latency` is prose, not a bullet whose glyph should be stripped. `\p{L}` (hence
+ * the `u` flag) rather than `[A-Za-z]`, so a non-ASCII first word is covered too.
+ */
+const BULLET_LINE_RE = new RegExp(`^[${BULLET_GLYPHS}]+(?:[\\s\\u00A0]+\\S|\\p{L})`, 'u');
 const BULLET_STRIP_RE = new RegExp(`^[${BULLET_GLYPHS}\\s\\u00A0]+`);
 
 export function isBulletLine(line: string): boolean {
@@ -410,9 +423,81 @@ function splitSegments(line: string): string[] {
 }
 
 /**
- * Fold 1–3 consecutive header lines into one entry. The period is lifted out first — it is
+ * A place, not a company or a role — "New York, NY", "Remote".
+ *
+ * Only needed because a four-line header block (WIC-3563 item 4) routinely puts the location on
+ * line 2, where it would otherwise win the `role` slot. Deliberately narrow: an explicit remote
+ * marker, or `<place>, <region code>` where the code is a real US state / territory or Canadian
+ * province.
+ *
+ * **The code must be on the list.** Accepting any two uppercase letters read a company's legal
+ * suffix as a state — `Globex, SA`, and likewise `SL`, `SE`, `BV`, `AG`, `OY` — so the company was
+ * dropped and its role promoted into the `company` slot, which then filed a *role* as a phantom
+ * company in the catalog. That is the exact bug class WIC-3559 and item 5 set out to kill, so the
+ * wide pattern was a regression, not a trade-off (found in QA review of WIC-3563, fixed under
+ * WIC-3564). `[A-Z]{2}` admits 676 codes; the list admits 69.
+ *
+ * Three codes are genuinely both — `AB` (Alberta / Swedish *aktiebolag*), `NV` (Nevada / Dutch
+ * *naamloze vennootschap*) and `AS` (American Samoa / Norwegian *aksjeselskap*) — and no amount of
+ * pattern work separates "Calgary, AB" from "Volvo, AB" on the string alone. They stay on the list
+ * and `buildExperienceEntry` protects the company slot by *position* instead: the first segment is
+ * never dropped, so the location reading can only ever cost a `role`, never an employer's name.
+ *
+ * The place half is `\p{L}` rather than `[A-Za-z]` so that "Montréal, QC" is filtered like
+ * "Toronto, ON"; under the ASCII class an accent silently exempted the line.
+ *
+ * The two are separate patterns because only the first wants case-insensitivity. Folding them into
+ * one `/…/i` would also let the region code match in lower case, and the uppercase requirement is
+ * most of what makes `, NY` a state code rather than the second half of a name.
+ */
+const REMOTE_SEGMENT_RE = /^(?:remote|hybrid|on-?site)$/i;
+const CITY_REGION_SEGMENT_RE = /^(\p{L}[\p{L}.'’ -]*),\s*([A-Z]{2})$/u;
+
+/**
+ * The 50 US states (rows 1–5), the federal district and the US territories (row 6), then the
+ * Canadian provinces and territories (row 7).
+ *
+ * Written as whitespace-separated text rather than an array of string literals purely for legibility:
+ * Prettier puts 69 short string literals on 69 separate lines, which buries the one property that
+ * matters here — that this is a closed list and you can see all of it at once.
+ */
+const REGION_CODES = new Set(
+  `AL AK AZ AR CA CO CT DE FL GA
+   HI ID IL IN IA KS KY LA ME MD
+   MA MI MN MS MO MT NE NV NH NJ
+   NM NY NC ND OH OK OR PA RI SC
+   SD TN TX UT VT VA WA WV WI WY
+   DC PR VI GU AS MP
+   AB BC MB NB NL NS NT NU ON PE QC SK YT`.split(/\s+/)
+);
+
+function isLocationSegment(segment: string): boolean {
+  if (REMOTE_SEGMENT_RE.test(segment)) return true;
+  const match = segment.match(CITY_REGION_SEGMENT_RE);
+  return match !== null && REGION_CODES.has(match[2]);
+}
+
+/**
+ * Is this line nothing but a period — "2021", "Jan 2020 – Present"?
+ *
+ * Two callers. `headerBlockAt` uses it to gate the fourth line of a header block, and
+ * `extractExperienceEntries` to recognise the block that would otherwise name a company after
+ * its own dates (WIC-3563 item 5).
+ */
+function isBarePeriodLine(line: string): boolean {
+  const match = line.match(DATE_RANGE_RE) ?? line.match(SINGLE_DATE_RE);
+  if (!match) return false;
+  return splitSegments(line.replace(match[0], ' ')).length === 0;
+}
+
+/**
+ * Fold 1–4 consecutive header lines into one entry. The period is lifted out first — it is
  * the only field with an unambiguous pattern — and the remaining text is then split on
  * separators, so `company` is never polluted by the role or the dates.
+ *
+ * `company` is empty when the block carried nothing but its dates. That is a real outcome, not a
+ * failure: callers must decide what a dateline-only block means in context rather than letting it
+ * name a company after itself, which is how a bare `2021` became an employer (WIC-3563 item 5).
  */
 function buildExperienceEntry(block: string[]): ExperienceEntry {
   let period = '';
@@ -433,9 +518,18 @@ function buildExperienceEntry(block: string[]): ExperienceEntry {
   }
 
   const segments = remainder.flatMap(splitSegments);
+  // Drop locations so they cannot take the role slot — but never the *first* segment, which is the
+  // company. A code like `AB` or `NV` is both a province and a legal suffix, so for a leading
+  // segment the employer reading always wins: dropping it would promote the role into `company` and
+  // file a role as a phantom company (WIC-3564). Dropping a later one costs at most a `role`, and
+  // `ExperienceEntry` has no location field to put it in anyway. Keeping segment 0 unconditionally
+  // also subsumes the old "never drop the last segment" fallback — a header whose only content
+  // reads as a place still names something, because that place *is* segment 0.
+  const fields = segments.filter((s, i) => i === 0 || !isLocationSegment(s));
+
   return {
-    company: segments[0] ?? block[0].trim(),
-    role: segments[1] ?? '',
+    company: fields[0] ?? '',
+    role: fields[1] ?? '',
     period,
     bullets: [],
   };
@@ -452,15 +546,30 @@ function buildExperienceEntry(block: string[]): ExperienceEntry {
  *
  * which is the single most common shape in real resumes and which the previous parser read as
  * two separate companies, discarding the role, the dates and every bullet underneath (WIC-3559).
+ *
+ * The lookahead reaches a fourth line (WIC-3563 item 4) to cover
+ *
+ *     Acme Corporation
+ *     New York, NY
+ *     Senior Software Engineer
+ *     Jan 2020 – Present
+ *
+ * but only when that fourth line is a bare period. Accepting any dated line there would fold two
+ * adjacent dateless employers plus the second one's role into a single entry — strictly worse than
+ * the mis-slotting it set out to fix. A bare dateline cannot be an employer, so it is safe to
+ * reach for; a line like `Software Engineer | 2020 – 2022` might be one, so it is not.
  */
+const MAX_HEADER_BLOCK = 4;
+
 function headerBlockAt(lines: string[], i: number): string[] | null {
   if (!looksLikeEntryHeader(lines[i])) return null;
   if (hasDatePattern(lines[i])) return [lines[i]];
 
   const block = [lines[i]];
-  for (let k = i + 1; k < Math.min(i + 3, lines.length); k++) {
+  for (let k = i + 1; k < Math.min(i + MAX_HEADER_BLOCK, lines.length); k++) {
     const next = lines[k];
     if (isBulletLine(next) || !looksLikeEntryHeader(next)) break;
+    if (block.length === MAX_HEADER_BLOCK - 1 && !isBarePeriodLine(next)) break;
     block.push(next);
     if (hasDatePattern(next)) return block;
   }
@@ -488,8 +597,23 @@ export function extractExperienceEntries(parsed: ParsedResume): ExperienceEntry[
 
       const block = headerBlockAt(lines, i);
       if (block) {
+        const entry = buildExperienceEntry(block);
+        if (!entry.company) {
+          // A dateline with no employer on it — a `2021` or `Jan 2020 – Present` stranded under
+          // the bullets of the job it belongs to. It used to open an entry named after its own
+          // dates, which then reached `addCompanyToCatalog` and filed a date as a company
+          // (WIC-3563 item 5). Give the period to the entry above it if that entry has none;
+          // keep the text as a bullet if it does, so nothing is dropped.
+          if (currentEntry && !currentEntry.period) {
+            currentEntry.period = entry.period;
+          } else if (currentEntry) {
+            currentEntry.bullets.push(stripBulletGlyph(line));
+          }
+          i += block.length;
+          continue;
+        }
         if (currentEntry) entries.push(currentEntry);
-        currentEntry = buildExperienceEntry(block);
+        currentEntry = entry;
         i += block.length;
         continue;
       }
@@ -497,7 +621,8 @@ export function extractExperienceEntries(parsed: ParsedResume): ExperienceEntry[
       if (!currentEntry) {
         // First line of the section with no date anywhere near it: still a header, since a
         // section cannot open with an achievement. Preserves the bare "Acme Corp" shape.
-        currentEntry = buildExperienceEntry([line]);
+        const first = buildExperienceEntry([line]);
+        if (first.company) currentEntry = first;
         i++;
         continue;
       }
@@ -993,6 +1118,9 @@ export async function uploadResume(
         : null;
 
     const aiSkills = usedAI && aiResult ? (aiResult.skills ?? []).filter((s) => s.trim()) : [];
+    // Reported separately from `experienceSource`: skills fall back to the heuristic on their own,
+    // so an AI parse that returned no skills ships AI experiences next to heuristic skills.
+    const usedAiSkills = aiSkills.length > 0;
 
     const parseDebug: ParseDebugInfo = {
       aiAvailable,
@@ -1002,6 +1130,7 @@ export async function uploadResume(
       experienceEntryCount: experienceEntries.length,
       companiesAddedToCatalog,
       experienceSource: aiExperiences ? 'ai' : 'heuristic',
+      skillsSource: usedAiSkills ? 'ai' : 'heuristic',
       ...(aiError ? { aiError } : {}),
     };
 
@@ -1017,7 +1146,7 @@ export async function uploadResume(
           bullets: e.bullets,
         })),
       education,
-      skills: aiSkills.length > 0 ? aiSkills : skills,
+      skills: usedAiSkills ? aiSkills : skills,
       parseDebug,
     };
   } catch (err) {

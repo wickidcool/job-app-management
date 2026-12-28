@@ -269,6 +269,14 @@ export interface ParseDebugInfo {
    * heuristic output anyway.
    */
   experienceSource?: 'ai' | 'heuristic';
+  /**
+   * Which parse produced `skills` in the reply — a separate field because the two can disagree
+   * (WIC-3563 item 3). `experiences` is all-or-nothing, but `skills` falls back to the heuristic
+   * whenever the AI parse returned none, so an `experienceSource: 'ai'` reply can still be
+   * carrying heuristic skills. `experienceSource` is not lying about what it names; it simply
+   * does not name this.
+   */
+  skillsSource?: 'ai' | 'heuristic';
   aiError?: string;
   isDuplicate?: boolean;
 }
