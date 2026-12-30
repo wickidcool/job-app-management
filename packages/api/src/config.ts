@@ -6,6 +6,7 @@ export interface Config {
   nodeEnv: string;
   anthropicApiKey: string | null;
   llmModel: string;
+  aiParseTimeoutMs: number;
   supabaseUrl: string | null;
   supabaseAnonKey: string | null;
   supabaseJwtSecret: string | null;
@@ -47,6 +48,39 @@ function normalizeAnalyticsSink(raw: string | undefined): Config['analyticsSink'
 /** The documented defaults, kept as named constants so `.env.example` has one source of truth. */
 export const DEFAULT_PORT = 3000;
 export const DEFAULT_HOST = '127.0.0.1';
+
+/**
+ * WIC-3668 — the ceiling, in milliseconds, on the single synchronous Anthropic call the resume
+ * upload makes (`ai-parser.service.parseResumeWithAI`).
+ *
+ * The upload handler runs that parse inline in the request, and the browser aborts the whole
+ * upload at `UPLOAD_TIMEOUT_MS` (120 s, `web/.../ResumeUpload.tsx`). The AI leg is the only
+ * unbounded step in the pipeline — DB access has its own statement/connect deadlines, R2 writes
+ * are fast, and PDF/DOCX extraction is CPU-bounded by the Worker — so a slow or stalled parse is
+ * what pushes the upload past the client budget and surfaces as "upload times out". Bounding it
+ * below the client budget guarantees the upload returns in time: on expiry the parse is aborted
+ * and the caller falls back to the heuristic parse, which still produces a valid STAR export.
+ *
+ * 60 s leaves generous headroom under the 120 s client budget for the rest of the pipeline even
+ * on a cold Worker. Override with `AI_PARSE_TIMEOUT_MS` to tune without a redeploy.
+ */
+export const DEFAULT_AI_PARSE_TIMEOUT_MS = 60_000;
+
+/**
+ * Resolve `AI_PARSE_TIMEOUT_MS`: blank means "unset" (the documented default), and anything
+ * non-blank that is not a positive integer throws naming the variable — the diagnosable-error
+ * posture `resolvePort` established, rather than a silent `NaN` fed to `setTimeout`.
+ */
+export function resolveAiParseTimeoutMs(raw: string | undefined): number {
+  if (!raw || raw.trim() === '') return DEFAULT_AI_PARSE_TIMEOUT_MS;
+  const ms = Number(raw);
+  if (!Number.isInteger(ms) || ms <= 0) {
+    throw new Error(
+      `Invalid AI_PARSE_TIMEOUT_MS: ${JSON.stringify(raw)} — must be a positive integer (milliseconds).`
+    );
+  }
+  return ms;
+}
 
 /**
  * WIC-2197 — resolve `PORT` so that *blank* means "unset", and invalid means a
@@ -126,6 +160,7 @@ export function getConfig(): Config {
       nodeEnv: process.env.NODE_ENV ?? 'development',
       anthropicApiKey: cleanKey || null,
       llmModel: process.env.LLM_MODEL ?? 'claude-sonnet-4-6',
+      aiParseTimeoutMs: resolveAiParseTimeoutMs(process.env.AI_PARSE_TIMEOUT_MS),
       // WIC-2191 — `||`, not `??`, on the two that gate `middleware/auth.ts`'s
       // local-dev bypass: a blank env var must resolve to `null` rather than to
       // `''`, so the declared `string | null` is honest and "unset" has exactly
