@@ -13,6 +13,7 @@
     "db:generate": "drizzle-kit generate && tsx src/db/generate-journal.ts",
     "db:journal": "tsx src/db/generate-journal.ts",
     "db:journal:check": "tsx src/db/generate-journal.ts --check",
+    "db:preflight": "tsx src/db/preflight-db-cli.ts",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:rls": "node scripts/apply-rls.mjs",
     "db:rls:verify": "node scripts/verify-rls.mjs",

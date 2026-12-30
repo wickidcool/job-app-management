@@ -894,6 +894,15 @@ jobs:
             exit 1
           fi
           export DATABASE_URL
+          # WIC-3671: authenticate the reconstructed pooler URL with a `SELECT 1`
+          # BEFORE migrating. The "Credential preflight" step above only validates
+          # SUPABASE_ANON_KEY against the Supabase auth endpoint — it never opens a
+          # Postgres connection — so a stale/rotated SUPABASE_DATABASE_PASSWORD passed
+          # it and died here as a raw `28P01 password authentication failed` with no
+          # pointer to the secret to fix (the 2026-12-30 prod-deploy outage). This
+          # probes the exact DATABASE_URL migrate uses and fails loudly/early, naming
+          # SUPABASE_DATABASE_PASSWORD and the Supabase dashboard path.
+          npm run db:preflight --workspace=@wic/api
           npm run db:migrate --workspace=@wic/api
           # WIC-905: apply idempotent RLS + role grants, then fail the deploy if any
           # user-scoped table is not RLS-enforced (defense-in-depth for the publishable key).
@@ -1404,6 +1413,15 @@ jobs:
             exit 1
           fi
           export DATABASE_URL
+          # WIC-3671: authenticate the reconstructed pooler URL with a `SELECT 1`
+          # BEFORE migrating. The "Credential preflight" step above only validates
+          # SUPABASE_ANON_KEY against the Supabase auth endpoint — it never opens a
+          # Postgres connection — so a stale/rotated SUPABASE_DATABASE_PASSWORD passed
+          # it and died here as a raw `28P01 password authentication failed` with no
+          # pointer to the secret to fix (the 2026-12-30 prod-deploy outage). This
+          # probes the exact DATABASE_URL migrate uses and fails loudly/early, naming
+          # SUPABASE_DATABASE_PASSWORD and the Supabase dashboard path.
+          npm run db:preflight --workspace=@wic/api
           npm run db:migrate --workspace=@wic/api
           # WIC-905: apply idempotent RLS + role grants, then fail the deploy if any
           # user-scoped table is not RLS-enforced (defense-in-depth for the publishable key).
