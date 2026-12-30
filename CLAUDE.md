@@ -81,6 +81,7 @@ approval recorded in the PR review — never by editing the pattern set to fit t
 | `DATABASE_URL` | Fallback + migrations | Supabase transaction-pooler URL (port 6543), pushed as a production Worker secret by `deploy.yml` and read by the migration runner. Production now reaches Postgres through the top-level `HYPERDRIVE` binding; `DATABASE_URL` is the `db/client.ts` fallback, used only when no Hyperdrive binding is present (e.g. bare `wrangler dev`). |
 | `ANTHROPIC_API_KEY` | For AI | Anthropic Claude key for resume parsing, job-fit analysis, dialogue capture. AI features are disabled when unset. |
 | `LLM_MODEL` | No | Model id for the AI features. Defaults to `claude-sonnet-4-6` (`config.ts`). |
+| `AI_PARSE_TIMEOUT_MS` | No | Ceiling (ms) on the inline resume AI parse; on expiry the parse is aborted and the upload falls back to the heuristic parser (WIC-3668). Defaults to `60000` (`config.ts`), kept below the 120s client upload budget. |
 | `POSTHOG_API_KEY` | For analytics | PostHog write key, pushed as a production Worker **secret** by `deploy.yml`. Unset ⇒ the analytics sink degrades to noop with a warning. |
 | `ANALYTICS_SINK` | No | `posthog` in prod (set in `wrangler.jsonc` `vars`). |
 | `POSTHOG_HOST` | No | `https://us.i.posthog.com` (set in `wrangler.jsonc` `vars`; same value is the `config.ts` default). |

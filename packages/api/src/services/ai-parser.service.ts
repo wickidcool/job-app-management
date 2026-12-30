@@ -106,44 +106,70 @@ export async function parseResumeWithAI(rawText: string): Promise<AIParseResult 
     return null;
   }
 
+  // WIC-3668 — the resume upload runs this parse inline in the request, and the browser aborts
+  // the whole upload at a fixed budget (120 s). This streaming call is the only unbounded leg in
+  // the pipeline, so bound it below that budget: on expiry we abort the request and let the
+  // caller fall back to the heuristic parse, rather than let a slow parse time the upload out at
+  // the client. An AbortSignal (not the SDK `timeout` option) is used deliberately — a user
+  // abort is not retried, so the wall-clock ceiling is exactly the budget, not `timeout ×
+  // (maxRetries + 1)`.
+  const timeoutMs = getConfig().aiParseTimeoutMs;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   console.log('[ai-parser] Sending resume to Claude API (streaming)...');
-  const stream = anthropic.messages.stream({
-    model: 'claude-sonnet-4-6',
-    max_tokens: 32768,
-    messages: [
-      {
-        role: 'user',
-        content: PARSE_PROMPT + rawText,
-      },
-    ],
-  });
-
-  const response = await stream.finalMessage();
-  console.log(`[ai-parser] Claude API response received, stop_reason: ${response.stop_reason}`);
-  console.log(
-    `[ai-parser] Response content blocks: ${response.content.map((b) => b.type).join(', ')}`
-  );
-
-  const textBlock = response.content.find((block) => block.type === 'text');
-  if (!textBlock || textBlock.type !== 'text') {
-    console.log('[ai-parser] No text block in Claude response');
-    return null;
-  }
-
-  const jsonMatch = textBlock.text.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) {
-    console.log('[ai-parser] Could not extract JSON from Claude response');
-    console.log('[ai-parser] Response preview:', textBlock.text.substring(0, 500));
-    return null;
-  }
-
   try {
-    const parsed = JSON.parse(jsonMatch[0]) as AIParseResult;
-    console.log(`[ai-parser] Parsed ${parsed.projects?.length ?? 0} projects from response`);
-    return parsed;
-  } catch (parseError) {
-    console.error('[ai-parser] Failed to parse JSON:', parseError);
-    throw parseError;
+    const stream = anthropic.messages.stream(
+      {
+        model: 'claude-sonnet-4-6',
+        max_tokens: 32768,
+        messages: [
+          {
+            role: 'user',
+            content: PARSE_PROMPT + rawText,
+          },
+        ],
+      },
+      { signal: controller.signal }
+    );
+
+    const response = await stream.finalMessage();
+    console.log(`[ai-parser] Claude API response received, stop_reason: ${response.stop_reason}`);
+    console.log(
+      `[ai-parser] Response content blocks: ${response.content.map((b) => b.type).join(', ')}`
+    );
+
+    const textBlock = response.content.find((block) => block.type === 'text');
+    if (!textBlock || textBlock.type !== 'text') {
+      console.log('[ai-parser] No text block in Claude response');
+      return null;
+    }
+
+    const jsonMatch = textBlock.text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      console.log('[ai-parser] Could not extract JSON from Claude response');
+      console.log('[ai-parser] Response preview:', textBlock.text.substring(0, 500));
+      return null;
+    }
+
+    try {
+      const parsed = JSON.parse(jsonMatch[0]) as AIParseResult;
+      console.log(`[ai-parser] Parsed ${parsed.projects?.length ?? 0} projects from response`);
+      return parsed;
+    } catch (parseError) {
+      console.error('[ai-parser] Failed to parse JSON:', parseError);
+      throw parseError;
+    }
+  } catch (err) {
+    // Translate the timeout abort into a clear, catchable error. The caller
+    // (`resume.service.uploadResume`) records this as `aiError` and continues with the heuristic
+    // parse, so the upload still succeeds — just without the richer AI STAR output.
+    if (controller.signal.aborted) {
+      throw new Error(`[ai-parser] resume parse exceeded ${timeoutMs}ms budget and was aborted`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
