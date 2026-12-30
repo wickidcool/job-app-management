@@ -77,6 +77,17 @@ describe('runDbPreflight', () => {
     expect(res.reason).toBe('host-unreachable');
   });
 
+  it('maps EAI_AGAIN (errno) to host-unreachable (transient DNS, underscore in code)', async () => {
+    const res = await runDbPreflight(deps({ probe: failingProbe({ errno: 'EAI_AGAIN' }) }));
+    expect(res.reason).toBe('host-unreachable');
+    expect(res.detail).toContain('SUPABASE_POOLER_REGION');
+  });
+
+  it('maps EAI_AGAIN reported in `code` to host-unreachable too (postgres driver shape)', async () => {
+    const res = await runDbPreflight(deps({ probe: failingProbe({ code: 'EAI_AGAIN' }) }));
+    expect(res.reason).toBe('host-unreachable');
+  });
+
   it('maps ETIMEDOUT to network-error', async () => {
     const res = await runDbPreflight(deps({ probe: failingProbe({ errno: 'ETIMEDOUT' }) }));
     expect(res.reason).toBe('network-error');

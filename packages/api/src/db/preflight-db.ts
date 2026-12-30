@@ -83,9 +83,11 @@ export function classifyDbProbeError(err: DbProbeError, target: string): DbPrefl
   // `.code` or `.errno` (the driver also sets a numeric `.errno` like -3008, which
   // we ignore). Those string codes are disjoint from Postgres SQLSTATEs, and the
   // SQLSTATE branches below run first, so a server that answered (e.g. 28P01) is
-  // never misread as a socket problem.
+  // never misread as a socket problem. The character class allows `_` so DNS
+  // codes with an underscore (`EAI_AGAIN`) match; 5-char Postgres SQLSTATEs have
+  // no underscore, so the two sets stay disjoint.
   const socket = [code, err.errno].find(
-    (v): v is string => typeof v === 'string' && /^E[A-Z]+$/.test(v)
+    (v): v is string => typeof v === 'string' && /^E[A-Z_]+$/.test(v)
   );
 
   // 28P01 = invalid_password, 28000 = invalid_authorization_specification.
