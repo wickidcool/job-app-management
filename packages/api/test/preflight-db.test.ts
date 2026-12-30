@@ -6,8 +6,12 @@ import {
   type DbProbeError,
 } from '../src/db/preflight-db.js';
 
+// Host uses the RFC 2606 reserved `.invalid` TLD so the literal cannot name a
+// live credential — matches the gitleaks `pc-db-connection-string` host-class
+// allowlist (the probe is mocked, so the host is never dialed). The `s3cr3t`
+// password is retained to keep the masking assertion below meaningful.
 const URL_OK =
-  'postgresql://postgres.abcdef:s3cr3t@aws-1-us-west-2.pooler.supabase.com:6543/postgres';
+  'postgresql://postgres.abcdef:s3cr3t@aws-1-us-west-2.pooler.supabase.invalid:6543/postgres';
 
 /** A probe that rejects with a `postgres`/node-style error. */
 function failingProbe(err: DbProbeError): DbPreflightDeps['probe'] {
