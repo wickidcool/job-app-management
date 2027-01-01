@@ -7,11 +7,13 @@
 	"compatibility_date": "2026-05-05",
 	"compatibility_flags": ["nodejs_compat"],
 
-	// 1-minute cron. Each fire = one bounded /api/health sample. CRITICAL is declared only
-	// after FAILURE_THRESHOLD consecutive failing fires (~3 min), so a self-healing 503
-	// that recovers the next minute never reaches the alert path.
+	// 5-minute cron (WIC-3756: backed off from 1-minute — no customers yet, so sub-minute
+	// outage detection is unnecessary; also keeps KV writes well under the free cap). Each
+	// fire = one bounded /api/health sample. CRITICAL is declared only after
+	// FAILURE_THRESHOLD consecutive failing fires (~20 min at this cadence), so a
+	// self-healing 503 that recovers on the next fire never reaches the alert path.
 	"triggers": {
-		"crons": ["* * * * *"]
+		"crons": ["*/5 * * * *"]
 	},
 
 	// Incident state (consecutiveFailures + incidentOpen). The `id` below is a PLACEHOLDER
