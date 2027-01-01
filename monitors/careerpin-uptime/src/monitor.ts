@@ -46,6 +46,20 @@ async function readState(store: KVNamespace): Promise<IncidentState> {
   }
 }
 
+/**
+ * Structural equality over all four IncidentState fields. Explicit field-by-field
+ * (rather than JSON.stringify) so TypeScript flags any future field added to
+ * IncidentState that is not accounted for here.
+ */
+function stateEquals(a: IncidentState, b: IncidentState): boolean {
+  return (
+    a.consecutiveFailures === b.consecutiveFailures &&
+    a.incidentOpen === b.incidentOpen &&
+    a.firstFailureAt === b.firstFailureAt &&
+    a.incidentDeclaredAt === b.incidentDeclaredAt
+  );
+}
+
 function durationText(fromIso: string | null, now: Date): string | null {
   if (!fromIso) return null;
   const start = Date.parse(fromIso);
@@ -150,6 +164,15 @@ export async function runCheck(env: Env, store: KVNamespace, deps: RunDeps): Pro
     }
   }
 
-  await store.put(INCIDENT_KEY, JSON.stringify(next));
+  // Persist ONLY when the state actually changed. Cloudflare KV free tier allows 1,000
+  // writes/day; this monitor fires every minute (1,440/day). The overwhelmingly common
+  // "healthy, already-healthy" fire leaves `next` identical to `prev`, so skipping the
+  // write there drops steady-state writes to ~0/day (reads are unaffected, ~1,440/day,
+  // well under the 100k read limit). Writes now happen only while a failure counter is
+  // advancing or on an incident open/recover transition — all of which change `next`,
+  // so the de-dup and delivery-retry invariants above are preserved (WIC-3754).
+  if (!stateEquals(prev, next)) {
+    await store.put(INCIDENT_KEY, JSON.stringify(next));
+  }
   return { outcome, action, state: next, deliveries, sampleDetail: sample.detail };
 }

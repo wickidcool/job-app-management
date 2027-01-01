@@ -4,13 +4,15 @@ import type { AlertSink, DeliveryResult, IncidentDetails } from '../src/alert';
 import type { Env } from '../src/types';
 import type { Sample } from '../src/classify';
 
-/** In-memory KV good enough for get/put. */
+/** In-memory KV good enough for get/put. Counts puts so tests can assert write volume. */
 class FakeKV {
   private m = new Map<string, string>();
+  puts = 0;
   async get(k: string): Promise<string | null> {
     return this.m.get(k) ?? null;
   }
   async put(k: string, v: string): Promise<void> {
+    this.puts += 1;
     this.m.set(k, v);
   }
 }
@@ -180,6 +182,65 @@ describe('runCheck — incident lifecycle', () => {
     const r = await fire(sink, HEALTHY);
     expect(r.outcome).toBe('healthy');
     expect(r.state.consecutiveFailures).toBe(0);
+  });
+
+  it('WIC-3754 — steady healthy performs ZERO KV writes (state never changes)', async () => {
+    const { sink } = recordingSink();
+    for (let i = 0; i < 10; i++) await fire(sink, HEALTHY);
+    expect(kv.puts).toBe(0);
+  });
+
+  it('WIC-3754 — a failing fire that advances the counter DOES write', async () => {
+    const { sink } = recordingSink();
+    await fire(sink, HEALTHY); // healthy→healthy: no write
+    expect(kv.puts).toBe(0);
+    const r = await fire(sink, ERR500); // counter 0→1: state changed → write
+    expect(r.state.consecutiveFailures).toBe(1);
+    expect(kv.puts).toBe(1);
+  });
+
+  it('WIC-3754 — open and recover transitions each write exactly once; de-dup fires do not', async () => {
+    const { sink } = recordingSink();
+    // fires 1..3 advance the counter → 3 writes
+    for (let i = 0; i < 3; i++) await fire(sink, ERR500);
+    expect(kv.puts).toBe(3);
+    // fire 4 crosses threshold → incident opens (state changes) → 1 write
+    const r4 = await fire(sink, ERR500);
+    expect(r4.action).toBe('critical_declared');
+    expect(kv.puts).toBe(4);
+    // fires 5..7 already-open, counter advances → still writes each (counter changed)
+    for (let i = 0; i < 3; i++) await fire(sink, ERR500);
+    expect(kv.puts).toBe(7);
+    // recovery flips incidentOpen true→false and resets counter → 1 write
+    const rec = await fire(sink, HEALTHY);
+    expect(rec.action).toBe('recovered');
+    expect(kv.puts).toBe(8);
+    // steady healthy afterwards → no further writes
+    for (let i = 0; i < 5; i++) await fire(sink, HEALTHY);
+    expect(kv.puts).toBe(8);
+  });
+
+  it('WIC-3754 — delivery-retry path still writes (counter advanced even though incident stayed closed)', async () => {
+    const emails: IncidentDetails[] = [];
+    const cards: IncidentDetails[] = [];
+    const sink: AlertSink = {
+      async sendEmail(d) {
+        emails.push(d);
+        return { channel: 'email', ok: false, info: 'boom' };
+      },
+      async fileCard(d) {
+        cards.push(d);
+        return { channel: 'card', ok: false, info: 'boom' };
+      },
+    };
+    for (let i = 0; i < 3; i++) await fire(sink, ERR500);
+    expect(kv.puts).toBe(3);
+    // fire 4: both channels fail → incidentOpen stays false BUT counter advanced to 4 → must write
+    const r4 = await fire(sink, ERR500);
+    expect(r4.action).toBe('critical_delivery_failed');
+    expect(r4.state.incidentOpen).toBe(false);
+    expect(r4.state.consecutiveFailures).toBe(4);
+    expect(kv.puts).toBe(4);
   });
 
   it('per-incident dedup — a second wedge after recovery re-alerts with a fresh card', async () => {
