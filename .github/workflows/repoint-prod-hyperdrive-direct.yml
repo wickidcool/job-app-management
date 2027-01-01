@@ -1,0 +1,360 @@
+# WIC-3799: repoint the PRODUCTION Hyperdrive origin to the Supabase DIRECT
+# connection (:5432), restoring the WIC-3627 (2026-12-29) known-good pin.
+#
+# WHY THIS EXISTS
+# ---------------
+# The prod Hyperdrive config (`e377f340…`, `jobtrail-prod`) has drifted back to
+# the Supavisor **transaction pooler** origin (`…pooler.supabase.com:6543`).
+# Hyperdrive is itself a pooler, so pooling in front of the transaction pooler
+# *double-pools*: it leaks Supavisor client sockets until the 400-client cap
+# trips and `/api/health` flaps `503 (EMAXCONN) max client connections reached`.
+# The durable fix — chosen by the owner in board question `89316d01` (option B)
+# and proven on 2026-12-29 — is to point Hyperdrive straight at the Supabase
+# **Direct** connection (`db.<ref>.supabase.co:5432`, user `postgres`), which
+# bypasses Supavisor entirely.
+#
+# `provision-prod-hyperdrive.yml` cannot do this: its CREATE path derives the
+# *pooler* host even at :5432, and it only ever CREATEs/reuses a config — it
+# never PATCHes an existing config's origin. This workflow PATCHes the live
+# config's origin in place.
+#
+# SAFETY — THIS CANNOT LEAVE PROD WORSE THAN IT STARTED
+# -----------------------------------------------------
+#   1. PREFLIGHT proves `SUPABASE_DATABASE_PASSWORD` actually authenticates,
+#      by connecting to the CURRENT pooler origin over IPv4 (`SELECT 1`) BEFORE
+#      touching the live config. A wrong/stale secret aborts here, unchanged.
+#   2. It records the current origin (host/port/user) so it can restore it.
+#   3. After the PATCH + pool restart, it verifies `/api/health` db==ok. If the
+#      Direct origin does not come up healthy, it AUTO-ROLLS-BACK to the
+#      recorded `:6543` pooler origin (same proven-valid password), so the
+#      end state is never worse than today's manual-restart baseline.
+#
+# SECRET-HANDLING FENCE (house pattern, mirrors provision-prod-hyperdrive.yml):
+#   * the CF token never appears in argv — curl reads it from a 0600 config file;
+#   * the DB password reaches psql via PGPASSWORD and the CF API via jq --arg —
+#     never in argv, never echoed;
+#   * no `set -x` in any step where a secret is in scope;
+#   * the only mutating calls are the Hyperdrive origin PATCH (+ the restart,
+#     + a rollback PATCH on failure).
+#
+# It does NOT deploy and does NOT push to `main`.
+name: Repoint Prod Hyperdrive to Direct (WIC-3799)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type REPOINT to confirm (PATCHes the live prod Hyperdrive origin to Direct :5432)'
+        required: true
+        type: string
+
+# No git writes; this workflow only calls the Cloudflare API and probes health.
+permissions:
+  contents: read
+
+# Share the provisioning group so a scope-watch tick cannot race this PATCH.
+concurrency:
+  group: prod-hyperdrive-provision
+  cancel-in-progress: false
+
+jobs:
+  repoint:
+    name: Repoint prod Hyperdrive origin to the Supabase Direct connection
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # SUPABASE_DATABASE_PASSWORD and CLOUDFLARE_ACCOUNT_ID live as `production`
+    # environment secrets/vars. The `production` environment has no protection
+    # rules, so a dispatch enters it without waiting on a reviewer.
+    environment: production
+
+    steps:
+      - name: Refuse an unconfirmed dispatch
+        if: inputs.confirm != 'REPOINT'
+        run: |
+          echo "::error::Refusing to run. Re-dispatch with confirm=REPOINT."
+          exit 1
+
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Resolve the production Hyperdrive config id from wrangler.jsonc
+        id: cfg
+        run: |
+          set -euo pipefail
+          CONFIG_ID=$(python3 - <<'PY'
+          import re, sys
+          src = open("wrangler.jsonc", encoding="utf-8").read()
+          # First TOP-LEVEL ("\n\t") hyperdrive array, then its first "id". The
+          # env.preview block is nested deeper and points at the DEV database.
+          m = re.search(r'\n\t"hyperdrive"\s*:\s*\[(.*?)\]', src, re.S)
+          if not m:
+              sys.exit("could not find top-level hyperdrive block in wrangler.jsonc")
+          idm = re.search(r'"id"\s*:\s*"([0-9a-f]{32})"', m.group(1))
+          if not idm:
+              sys.exit("could not find id in top-level hyperdrive block")
+          print(idm.group(1))
+          PY
+          )
+          PREVIEW_ID="374db58fe1014823a9e54ba393125676"
+          if [ "$CONFIG_ID" = "$PREVIEW_ID" ]; then
+            echo "::error::Resolved config id equals the PREVIEW (dev) id. Refusing."
+            exit 1
+          fi
+          echo "resolved production Hyperdrive config id: $CONFIG_ID"
+          echo "config_id=$CONFIG_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Derive Direct + pooler origins from production vars
+        id: origins
+        env:
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_POOLER_REGION: ${{ vars.SUPABASE_POOLER_REGION }}
+          SUPABASE_POOLER_PREFIX: ${{ vars.SUPABASE_POOLER_PREFIX }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL:-}" ]; then
+            echo "::error::SUPABASE_URL (production variable) is empty."
+            exit 1
+          fi
+          PROJECT_REF=$(echo "$SUPABASE_URL" | sed 's|https://||' | sed 's|\.supabase\.co.*||')
+          REGION="${SUPABASE_POOLER_REGION:-us-east-1}"
+          PREFIX="${SUPABASE_POOLER_PREFIX:-aws-1}"
+
+          # Direct connection (target): bypasses Supavisor entirely.
+          DIRECT_HOST="db.${PROJECT_REF}.supabase.co"
+          DIRECT_USER="postgres"
+          # Current pooler origin (for the preflight credential check + rollback).
+          POOLER_HOST="${PREFIX}-${REGION}.pooler.supabase.com"
+          POOLER_USER="postgres.${PROJECT_REF}"
+
+          echo "  direct host : $DIRECT_HOST (user postgres, :5432)"
+          echo "  pooler host : $POOLER_HOST (user postgres.<ref>, :6543)"
+          {
+            echo "project_ref=$PROJECT_REF"
+            echo "direct_host=$DIRECT_HOST"
+            echo "direct_user=$DIRECT_USER"
+            echo "pooler_host=$POOLER_HOST"
+            echo "pooler_user=$POOLER_USER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: PREFLIGHT — prove SUPABASE_DATABASE_PASSWORD authenticates (IPv4 pooler)
+        env:
+          PGPASSWORD: ${{ secrets.SUPABASE_DATABASE_PASSWORD }}
+          POOLER_HOST: ${{ steps.origins.outputs.pooler_host }}
+          POOLER_USER: ${{ steps.origins.outputs.pooler_user }}
+        run: |
+          set -euo pipefail
+          # NOTE: deliberately no `set -x` — the password is in scope for this step.
+          if [ -z "${PGPASSWORD:-}" ]; then
+            echo "::error::SUPABASE_DATABASE_PASSWORD (production secret) is empty."
+            exit 1
+          fi
+          # Connect to the CURRENT transaction pooler (IPv4, runner-reachable) and
+          # run SELECT 1. The pooler and the Direct connection share the same DB
+          # password, so a success here proves the secret is valid WITHOUT having
+          # touched the live Hyperdrive config yet. Password via PGPASSWORD only.
+          if ! psql "host=${POOLER_HOST} port=6543 user=${POOLER_USER} dbname=postgres sslmode=require connect_timeout=15" \
+                 -tAc 'select 1' >/tmp/pf.out 2>/tmp/pf.err; then
+            echo "::error::PREFLIGHT failed — SUPABASE_DATABASE_PASSWORD did not authenticate against the pooler."
+            echo "  Refusing to PATCH the live config. No production state changed."
+            # psql error text is safe to surface (no secret in it).
+            sed 's/^/  psql: /' /tmp/pf.err || true
+            exit 1
+          fi
+          if [ "$(tr -d '[:space:]' < /tmp/pf.out)" != "1" ]; then
+            echo "::error::PREFLIGHT connected but SELECT 1 did not return 1. Refusing."
+            exit 1
+          fi
+          echo "PREFLIGHT ok — the password authenticates; safe to repoint."
+
+      - name: Record the current origin (for rollback)
+        id: current
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_CAREERPIN_ACCOUNT_ID }}
+          CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
+        run: |
+          set -euo pipefail
+          # NOTE: no `set -x` — CF token in scope.
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "::error::CLOUDFLARE_CAREERPIN_API_TOKEN / CLOUDFLARE_CAREERPIN_ACCOUNT_ID are empty."
+            exit 1
+          fi
+          CURLRC="$(mktemp)"; chmod 600 "$CURLRC"
+          printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" > "$CURLRC"
+          trap 'rm -f "$CURLRC"' EXIT
+          API="https://api.cloudflare.com/client/v4"
+          BODY="$(mktemp)"
+          HTTP=$(curl -sS -K "$CURLRC" -o "$BODY" -w '%{http_code}' \
+                   "$API/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs/$CONFIG_ID")
+          echo "  get config -> HTTP $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Could not read the current Hyperdrive config (HTTP $HTTP)."
+            jq -r '.errors[]? | "  - [\(.code)] \(.message)"' "$BODY" 2>/dev/null || true
+            exit 1
+          fi
+          CUR_HOST=$(jq -r '.result.origin.host // ""' "$BODY")
+          CUR_PORT=$(jq -r '.result.origin.port // ""' "$BODY")
+          CUR_USER=$(jq -r '.result.origin.user // ""' "$BODY")
+          echo "  current origin: ${CUR_HOST}:${CUR_PORT} user=${CUR_USER}"
+          {
+            echo "host=$CUR_HOST"
+            echo "port=$CUR_PORT"
+            echo "user=$CUR_USER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: PATCH the origin to the Direct connection
+        id: patch
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_CAREERPIN_ACCOUNT_ID }}
+          CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
+          DIRECT_HOST: ${{ steps.origins.outputs.direct_host }}
+          DIRECT_USER: ${{ steps.origins.outputs.direct_user }}
+          SUPABASE_DATABASE_PASSWORD: ${{ secrets.SUPABASE_DATABASE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # NOTE: no `set -x` — CF token + DB password in scope.
+          CURLRC="$(mktemp)"; chmod 600 "$CURLRC"
+          printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" > "$CURLRC"
+          BODY="$(mktemp)"
+          trap 'rm -f "$CURLRC" "$BODY"' EXIT
+          API="https://api.cloudflare.com/client/v4"
+
+          PAYLOAD=$(jq -nc \
+            --arg host "$DIRECT_HOST" \
+            --arg user "$DIRECT_USER" \
+            --arg password "$SUPABASE_DATABASE_PASSWORD" \
+            '{origin:{scheme:"postgres", host:$host, port:5432,
+                      database:"postgres", user:$user, password:$password}}')
+
+          HTTP=$(curl -sS -K "$CURLRC" -X PATCH -H 'Content-Type: application/json' \
+                   --data "$PAYLOAD" -o "$BODY" -w '%{http_code}' \
+                   "$API/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs/$CONFIG_ID")
+          unset PAYLOAD
+          echo "  patch -> HTTP $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Origin PATCH failed (HTTP $HTTP)."
+            jq -r '.errors[]? | "  - [\(.code)] \(.message)"' "$BODY" 2>/dev/null || true
+            exit 1
+          fi
+          # Read back and assert the new origin took (origin is returned without
+          # the password, which is exactly what we want to confirm).
+          NH=$(jq -r '.result.origin.host // ""' "$BODY")
+          NP=$(jq -r '.result.origin.port // ""' "$BODY")
+          NU=$(jq -r '.result.origin.user // ""' "$BODY")
+          echo "  new origin: ${NH}:${NP} user=${NU}"
+          if [ "$NH" != "$DIRECT_HOST" ] || [ "$NP" != "5432" ] || [ "$NU" != "$DIRECT_USER" ]; then
+            echo "::error::Read-back origin does not match the Direct target."
+            exit 1
+          fi
+          echo "origin repointed to the Direct connection."
+
+      - name: Restart the pool + verify production health
+        id: verify
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_CAREERPIN_ACCOUNT_ID }}
+          CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
+        run: |
+          set -euo pipefail
+          # NOTE: no `set -x` — CF token in scope.
+          CURLRC="$(mktemp)"; chmod 600 "$CURLRC"
+          printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" > "$CURLRC"
+          trap 'rm -f "$CURLRC"' EXIT
+          API="https://api.cloudflare.com/client/v4"
+
+          # Drop any connections the pool is holding against the old origin so it
+          # rebuilds against the Direct connection immediately.
+          RHTTP=$(curl -sS -K "$CURLRC" -X POST -H 'Content-Type: application/json' \
+                    -o /dev/null -w '%{http_code}' \
+                    "$API/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs/$CONFIG_ID/restart")
+          echo "  restart -> HTTP $RHTTP"
+
+          sleep 10
+          URL="https://app.careerpin.app/api/health"
+          ok=0; last=""
+          for i in $(seq 1 18); do
+            code=$(curl -s -o /tmp/h.json -w '%{http_code}' --max-time 20 "$URL" || echo "000")
+            db=$(jq -r '.db // "?"' /tmp/h.json 2>/dev/null || echo "?")
+            last="HTTP $code db=$db"
+            echo "  attempt $i: $last"
+            if [ "$code" = "200" ] && [ "$db" = "ok" ]; then
+              ok=$((ok + 1))
+              if [ "$ok" -ge 3 ]; then
+                echo "healthy=true" >> "$GITHUB_OUTPUT"
+                echo "production healthy on the Direct origin (3 consecutive clean probes)."
+                exit 0
+              fi
+            else
+              ok=0
+            fi
+            sleep 5
+          done
+          echo "healthy=false" >> "$GITHUB_OUTPUT"
+          echo "::error::Production did NOT come up healthy on the Direct origin (last: $last)."
+          exit 1
+
+      - name: ROLLBACK to the previous origin if health did not recover
+        if: failure() && steps.patch.outcome == 'success'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_CAREERPIN_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_CAREERPIN_ACCOUNT_ID }}
+          CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
+          RB_HOST: ${{ steps.current.outputs.host }}
+          RB_PORT: ${{ steps.current.outputs.port }}
+          RB_USER: ${{ steps.current.outputs.user }}
+          SUPABASE_DATABASE_PASSWORD: ${{ secrets.SUPABASE_DATABASE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # NOTE: no `set -x` — CF token + DB password in scope.
+          echo "::warning::Health did not recover on Direct — rolling back to ${RB_HOST}:${RB_PORT} user=${RB_USER}."
+          if [ -z "${RB_HOST:-}" ] || [ -z "${RB_PORT:-}" ] || [ -z "${RB_USER:-}" ]; then
+            echo "::error::Previous origin was not recorded; cannot auto-roll-back. Restore the :6543 origin by hand."
+            exit 1
+          fi
+          CURLRC="$(mktemp)"; chmod 600 "$CURLRC"
+          printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" > "$CURLRC"
+          BODY="$(mktemp)"
+          trap 'rm -f "$CURLRC" "$BODY"' EXIT
+          API="https://api.cloudflare.com/client/v4"
+          PAYLOAD=$(jq -nc \
+            --arg host "$RB_HOST" --argjson port "$RB_PORT" \
+            --arg user "$RB_USER" --arg password "$SUPABASE_DATABASE_PASSWORD" \
+            '{origin:{scheme:"postgres", host:$host, port:$port,
+                      database:"postgres", user:$user, password:$password}}')
+          HTTP=$(curl -sS -K "$CURLRC" -X PATCH -H 'Content-Type: application/json' \
+                   --data "$PAYLOAD" -o "$BODY" -w '%{http_code}' \
+                   "$API/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs/$CONFIG_ID")
+          unset PAYLOAD
+          echo "  rollback patch -> HTTP $HTTP"
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Rollback PATCH failed (HTTP $HTTP). Restore the :6543 origin by hand."
+            jq -r '.errors[]? | "  - [\(.code)] \(.message)"' "$BODY" 2>/dev/null || true
+            exit 1
+          fi
+          curl -sS -K "$CURLRC" -X POST -H 'Content-Type: application/json' -o /dev/null \
+            "$API/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs/$CONFIG_ID/restart" || true
+          echo "rolled back to the previous origin."
+
+      - name: Summary
+        if: always()
+        env:
+          CONFIG_ID: ${{ steps.cfg.outputs.config_id }}
+          DIRECT_HOST: ${{ steps.origins.outputs.direct_host }}
+          HEALTHY: ${{ steps.verify.outputs.healthy }}
+        run: |
+          {
+            echo "## Repoint Prod Hyperdrive to Direct (WIC-3799)"
+            echo
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| config id | \`${CONFIG_ID:-?}\` |"
+            echo "| target origin | \`${DIRECT_HOST:-?}:5432\` user \`postgres\` |"
+            echo "| previous origin | \`${{ steps.current.outputs.host }}:${{ steps.current.outputs.port }}\` user \`${{ steps.current.outputs.user }}\` |"
+            echo "| health db==ok | \`${HEALTHY:-unknown}\` |"
+            echo
+            echo "This workflow does **not** deploy the Worker. It only repoints the"
+            echo "Hyperdrive origin via the Cloudflare API."
+          } >> "$GITHUB_STEP_SUMMARY"
